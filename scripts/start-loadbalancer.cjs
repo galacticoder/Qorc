@@ -709,10 +709,10 @@ async function checkStatsCredentials() {
     process.on('SIGINT', () => handleSignal('SIGINT'));
     process.on('SIGTERM', () => handleSignal('SIGTERM'));
 
-    child.on('exit', (code) => {
-      setTimeout(() => {
-        process.exit(Number.isInteger(code) ? code : 1);
-      }, 100);
+    child.on('error', error => logErr('Load balancer process error:', error.message));
+    child.on('close', (code, signal) => {
+      if (signal) logErr(`Load balancer terminated by ${signal}`);
+      process.exit(Number.isInteger(code) ? code : 1);
     });
     return;
   }
@@ -731,14 +731,16 @@ async function checkStatsCredentials() {
   const stderrLines = createLineCollector(collectLine);
   child.stdout.on('data', (chunk) => stdoutLines.push(chunk));
   child.stderr.on('data', (chunk) => stderrLines.push(chunk));
-  child.on('exit', async (code) => {
+  child.on('error', error => logErr('Load balancer process error:', error.message));
+  child.on('close', async (code, signal) => {
     stdoutLines.flush();
     stderrLines.flush();
-    await ui.stop();
+    await ui.stop().catch(error => logErr('Load balancer dashboard cleanup failed:', error.message));
 
     const exitCode = Number.isInteger(code) ? code : 1;
     if (exitCode !== 0) {
-      console.error(`\n[ERROR] Load balancer exited with code ${exitCode}`);
+      const reason = signal ? `signal ${signal}` : `code ${exitCode}`;
+      console.error(`\n[ERROR] Load balancer exited with ${reason}`);
       if (last.length) { console.error('[ERROR] Last output:'); for (const l of last) console.error('  ' + l); }
     }
     process.exit(exitCode);
@@ -751,4 +753,7 @@ async function checkStatsCredentials() {
     await ui.stop().catch(() => {});
     throw error;
   }
-})();
+})().catch(error => {
+  logErr(error.message);
+  process.exit(1);
+});

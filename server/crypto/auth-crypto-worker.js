@@ -1,3 +1,4 @@
+import { createPublicKey, verify } from 'node:crypto';
 import { parentPort } from 'node:worker_threads';
 import { ml_dsa87 as mlDsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { ristretto255_oprf as oprf } from '@noble/curves/ed25519.js';
@@ -19,6 +20,23 @@ import {
   AUTH_OPERATION_FAILED_MESSAGE,
 } from '../config/error-codes.js';
 import { wipeBytes } from '../utils/wipe.js';
+
+const ML_DSA_87_KEY_OPTIONS = { format: 'raw-public', asymmetricKeyType: 'ml-dsa-87' };
+
+function supportsNativeMlDsa() {
+  try {
+    const key = createPublicKey({ ...ML_DSA_87_KEY_OPTIONS, key: Buffer.alloc(ML_DSA_87_PUBLIC_KEY_BYTES) });
+    return key.asymmetricKeyType === ML_DSA_87_KEY_OPTIONS.asymmetricKeyType;
+  } catch {
+    return false;
+  }
+}
+
+const verifyMlDsa = supportsNativeMlDsa()
+  ? (signature, transcript, key) => verify(
+    null, transcript, createPublicKey({ ...ML_DSA_87_KEY_OPTIONS, key }), signature
+  )
+  : mlDsa87.verify;
 
 function exactBytes(value, expectedLength) {
   return value instanceof Uint8Array && value.length === expectedLength;
@@ -120,7 +138,7 @@ function verifyAnonymitySet(payload, cancelState) {
     const publicKey = payload.authPublicKeys.subarray(offset, offset + ML_DSA_87_PUBLIC_KEY_BYTES);
     let verified = false;
     try {
-      verified = mlDsa87.verify(payload.signature, payload.transcript, publicKey);
+      verified = verifyMlDsa(payload.signature, payload.transcript, publicKey);
     } catch {
       verified = false;
     }

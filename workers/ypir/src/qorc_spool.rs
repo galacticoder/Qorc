@@ -3,7 +3,7 @@
 //! A YPIR SimplePIR row is `db_cols` plaintext words of `pt_bits` each, and a
 //! retrieval returns exactly one row.
 
-use crate::bits::{read_bits, write_bits};
+use crate::bits::write_bits;
 
 /// Plaintext words needed to hold `len` bytes at `pt_bits` per word.
 pub fn words_for_bytes(len: usize, pt_bits: usize) -> usize {
@@ -11,18 +11,30 @@ pub fn words_for_bytes(len: usize, pt_bits: usize) -> usize {
 }
 
 pub fn pack_record(record: &[u8], pt_bits: usize, db_cols: usize) -> Vec<u16> {
+    let mut out = vec![0; db_cols];
+    pack_record_into(record, pt_bits, &mut out);
+    out
+}
+
+pub fn pack_record_into(record: &[u8], pt_bits: usize, out: &mut [u16]) {
     assert!(pt_bits > 0 && pt_bits <= 16);
     let needed = words_for_bytes(record.len(), pt_bits);
-    assert!(
-        needed <= db_cols,
-        "record of {} bytes needs {needed} words but a row holds {db_cols}",
-        record.len()
-    );
-    let mut out = vec![0u16; db_cols];
-    for (index, slot) in out.iter_mut().enumerate().take(needed) {
-        *slot = read_bits(record, index * pt_bits, pt_bits) as u16;
+    assert!(needed <= out.len());
+    let (words, padding) = out.split_at_mut(needed);
+    let mut input = record.iter().copied();
+    let mask = (1u32 << pt_bits) - 1;
+    let mut pending = 0;
+    let mut pending_bits = 0;
+    for word in words {
+        while pending_bits < pt_bits {
+            pending |= u32::from(input.next().unwrap_or(0)) << pending_bits;
+            pending_bits += 8;
+        }
+        *word = (pending & mask) as u16;
+        pending >>= pt_bits;
+        pending_bits -= pt_bits;
     }
-    out
+    padding.fill(0);
 }
 
 pub fn unpack_record(words: &[u64], pt_bits: usize, len: usize) -> Vec<u8> {
@@ -36,9 +48,28 @@ pub fn unpack_record(words: &[u64], pt_bits: usize, len: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::read_bits;
 
-
-
+    #[test]
+    fn streaming_packer_matches_bit_reader_and_clears_padding() {
+        let record: Vec<_> = (0..130).map(|index| (31 * index + 3) as u8).collect();
+        for pt_bits in 1..=16 {
+            for len in 0..=record.len() {
+                let input = &record[..len];
+                let needed = words_for_bytes(len, pt_bits);
+                let mut words = vec![u16::MAX; needed + 4];
+                pack_record_into(input, pt_bits, &mut words);
+                for (index, &word) in words[..needed].iter().enumerate() {
+                    assert_eq!(u64::from(word), read_bits(input, index * pt_bits, pt_bits));
+                }
+                assert_eq!(&words[needed..], &[0; 4]);
+            }
+        }
+    }
+}
 
 /// Wire encoding for the pieces that cross a process boundary.
 ///
@@ -164,18 +195,21 @@ pub mod wire {
             if rows == 0 || cols == 0 || rows > 8 || cols > 1 << 20 {
                 return None;
             }
-            if bytes.len() < offset + len * 8 {
+            let expected = rows
+                .checked_mul(cols)?
+                .checked_mul(params.crt_count)?
+                .checked_mul(params.poly_len)?;
+            if len != expected {
                 return None;
             }
+            let end = offset.checked_add(len.checked_mul(8)?)?;
+            let encoded = bytes.get(offset..end)?;
             let mut matrix = PolyMatrixNTT::zero(params, rows, cols);
-            if matrix.as_slice().len() != len {
-                return None;
-            }
             let target = matrix.as_mut_slice();
-            for (index, chunk) in bytes[offset..offset + len * 8].chunks_exact(8).enumerate() {
+            for (index, chunk) in encoded.chunks_exact(8).enumerate() {
                 target[index] = u64::from_le_bytes(chunk.try_into().ok()?);
             }
-            offset += len * 8;
+            offset = end;
             out.push(matrix);
         }
         if offset != bytes.len() {

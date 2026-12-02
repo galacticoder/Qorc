@@ -139,7 +139,7 @@ pub fn generate_fake_pack_pub_params<'a>(params: &'a Params) -> Vec<PolyMatrixNT
     pack_pub_params
 }
 
-pub type Precomp<'a> = Vec<(PolyMatrixNTT<'a>, Vec<PolyMatrixNTT<'a>>, Vec<Vec<usize>>)>;
+pub type Precomp<'a> = Vec<(PolyMatrixNTT<'a>, Vec<AlignedMemory64>, Vec<Vec<usize>>)>;
 
 #[derive(Clone)]
 pub struct OfflinePrecomputedValues<'a> {
@@ -158,6 +158,7 @@ pub struct YServer<'a, T> {
     params: &'a Params,
     smaller_params: Params,
     db_buf_aligned: AlignedMemory64, // db_buf: Vec<u8>, // stored transposed
+    stored_rows: usize,
     phantom: PhantomData<T>,
     pad_rows: bool,
     ypir_params: YPIRParams,
@@ -191,48 +192,67 @@ where
     where
         I: Iterator<Item = T>,
     {
-        // TODO: hack
-        // let lwe_params = LWEParams::default();
-        let mut ypir_params = YPIRParams::default();
-        ypir_params.is_simplepir = is_simplepir;
-        let bytes_per_pt_el = std::mem::size_of::<T>(); //1; //((lwe_params.pt_modulus as f64).log2() / 8.).ceil() as usize;
-
         let db_rows = 1 << (params.db_dim_1 + params.poly_len_log2);
-        let db_rows_padded = if pad_rows {
-            params.db_rows_padded()
-        } else {
-            db_rows
-        };
+        let db_rows_padded = if pad_rows { params.db_rows_padded() } else { db_rows };
+        let mut server = Self::empty_database(params, is_simplepir, pad_rows, db_rows_padded);
+        let db_cols = server.db_cols();
+        let storage = server.db_mut();
+        for i in 0..db_rows {
+            for j in 0..db_cols {
+                let index = if inp_transposed {
+                    i * db_cols + j
+                } else {
+                    j * db_rows_padded + i
+                };
+                storage[index] = db.next().unwrap();
+            }
+        }
+        server
+    }
+
+    /// Loads a row-major SimplePIR source directly into the transposed database.
+    pub fn new_simplepir_from_rows<E>(
+        params: &'a Params,
+        row_count: usize,
+        mut load_row: impl FnMut(&mut [T]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        const TILE_ROWS: usize = 32;
+        assert!(row_count > 0 && row_count <= params.db_rows_padded());
+        // Keep the negotiated query dimensions and store only the populated rows
+        // plus enough zeros to fill the SIMD kernel's last vector.
+        let stored_rows = row_count.next_multiple_of(8);
+        let mut server = Self::empty_database(params, true, true, stored_rows);
+        let db_cols = server.db_cols();
+        let mut tile = vec![T::default(); TILE_ROWS.min(row_count) * db_cols];
+        let storage = server.db_mut();
+        for start in (0..row_count).step_by(TILE_ROWS) {
+            let count = TILE_ROWS.min(row_count - start);
+            let active = &mut tile[..count * db_cols];
+            for row in active.chunks_exact_mut(db_cols) {
+                load_row(row)?;
+            }
+            for col in 0..db_cols {
+                let start = col * stored_rows + start;
+                for (destination, row) in storage[start..start + count]
+                    .iter_mut()
+                    .zip(active.chunks_exact(db_cols))
+                {
+                    *destination = row[col];
+                }
+            }
+        }
+        Ok(server)
+    }
+
+    fn empty_database(params: &'a Params, is_simplepir: bool, pad_rows: bool, stored_rows: usize) -> Self {
         let db_cols = if is_simplepir {
             params.instances * params.poly_len
         } else {
             1 << (params.db_dim_2 + params.poly_len_log2)
         };
 
-        let sz_bytes = db_rows_padded * db_cols * bytes_per_pt_el;
-
-        let mut db_buf_aligned = AlignedMemory64::new(sz_bytes / 8);
-        let db_buf_mut = as_bytes_mut(&mut db_buf_aligned);
-        let db_buf_ptr = db_buf_mut.as_mut_ptr() as *mut T;
-
-        for i in 0..db_rows {
-            for j in 0..db_cols {
-                let idx = if inp_transposed {
-                    i * db_cols + j
-                } else {
-                    j * db_rows_padded + i
-                };
-
-                unsafe {
-                    *db_buf_ptr.add(idx) = db.next().unwrap();
-                    // *db_buf_ptr.add(idx) = if i < db_rows {
-                    //     db.next().unwrap()
-                    // } else {
-                    //     T::default()
-                    // };
-                }
-            }
-        }
+        let sz_bytes = stored_rows * db_cols * std::mem::size_of::<T>();
+        let db_buf_aligned = AlignedMemory64::new(sz_bytes / 8);
 
         // Parameters for the second round (the "DoublePIR" round)
         let smaller_params = if is_simplepir {
@@ -258,9 +278,10 @@ where
             params,
             smaller_params,
             db_buf_aligned,
+            stored_rows,
             phantom: PhantomData,
             pad_rows,
-            ypir_params,
+            ypir_params: YPIRParams { is_simplepir },
         }
     }
 
@@ -287,19 +308,26 @@ where
     ) -> AlignedMemory64 {
         // let db_rows = 1 << (self.params.db_dim_1 + self.params.poly_len_log2);
         let db_rows_padded = self.db_rows_padded();
-        let db_cols = self.db_cols();
         assert_eq!(aligned_query_packed.len(), K * query_rows * db_rows_padded);
         assert_eq!(query_rows, 1);
 
+        let queries = std::array::from_fn(|index| {
+            let start = index * db_rows_padded;
+            &aligned_query_packed[start..start + db_rows_padded]
+        });
+        self.multiply_packed_queries::<K>(queries)
+    }
+
+    fn multiply_packed_queries<const K: usize>(&self, queries: [&[u64]; K]) -> AlignedMemory64 {
+        let db_cols = self.db_cols();
         let now = Instant::now();
         let mut result = AlignedMemory64::new(K * db_cols);
         fast_batched_dot_product_avx512::<K, _>(
             self.params,
             result.as_mut_slice(),
-            aligned_query_packed,
-            db_rows_padded,
-            &self.db(),
-            db_rows_padded,
+            queries,
+            self.db(),
+            self.stored_rows,
             db_cols,
         );
         debug!("Fast dot product in {} us", now.elapsed().as_micros());
@@ -357,9 +385,20 @@ where
         col_range: Range<usize>,
         seed_idx: u8,
     ) -> Vec<u64> {
-        let db_rows_poly = 1 << (self.params.db_dim_1);
-        let db_rows = 1 << (self.params.db_dim_1 + self.params.poly_len_log2);
-        assert_eq!(preprocessed_query.len(), db_rows_poly);
+        let cols = col_range.len();
+        let result = self.multiply_with_db_ring_columns(preprocessed_query, col_range, seed_idx);
+        transpose_generic(&result, cols, self.params.poly_len)
+    }
+
+    fn multiply_with_db_ring_columns(
+        &self,
+        preprocessed_query: &[PolyMatrixNTT],
+        col_range: Range<usize>,
+        seed_idx: u8,
+    ) -> Vec<u64> {
+        let poly_len = self.params.poly_len;
+        assert_eq!(preprocessed_query.len(), 1 << self.params.db_dim_1);
+        let stored_polys = self.stored_rows.div_ceil(poly_len);
 
         // assert_eq!(db_rows_poly, 1); // temporary restriction
 
@@ -375,26 +414,29 @@ where
         //     preprocessed_query.push(query_transformed_pol.ntt());
         // }
 
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(col_range.len() * self.params.poly_len);
         let db = self.db();
 
         let mut prod = PolyMatrixNTT::zero(self.params, 1, 1);
         let mut db_elem_poly = PolyMatrixRaw::zero(self.params, 1, 1);
         let mut db_elem_ntt = PolyMatrixNTT::zero(self.params, 1, 1);
 
-        for col in col_range.clone() {
+        for col in col_range {
             let mut sum = PolyMatrixNTT::zero(self.params, 1, 1);
 
-            for row in 0..db_rows_poly {
-                for z in 0..self.params.poly_len {
-                    db_elem_poly.data[z] =
-                        db[col * db_rows + row * self.params.poly_len + z].to_u64();
+            let start = col * self.stored_rows;
+            let values = &db[start..start + self.stored_rows];
+            for (row, block) in values.chunks(poly_len).enumerate() {
+                let (coefficients, padding) = db_elem_poly.as_mut_slice().split_at_mut(block.len());
+                for (coefficient, value) in coefficients.iter_mut().zip(block) {
+                    *coefficient = value.to_u64();
                 }
+                padding.fill(0);
                 to_ntt(&mut db_elem_ntt, &db_elem_poly);
 
                 multiply(&mut prod, &preprocessed_query[row], &db_elem_ntt);
 
-                if row == db_rows_poly - 1 {
+                if row == stored_polys - 1 {
                     add_into(&mut sum, &prod);
                 } else {
                     add_into_no_reduce(&mut sum, &prod);
@@ -413,11 +455,7 @@ where
             }
         }
 
-        // result
-        let now = Instant::now();
-        let res = transpose_generic(&result, col_range.len(), self.params.poly_len);
-        debug!("transpose in {} us", now.elapsed().as_micros());
-        res
+        result
     }
 
     pub fn generate_pseudorandom_query(&self, public_seed_idx: u8) -> Vec<PolyMatrixNTT<'a>> {
@@ -574,55 +612,53 @@ where
     pub fn perform_offline_precomputation_simplepir(
         &self,
         measurement: Option<&mut Measurement>,
-    ) -> OfflinePrecomputedValues {
-        // Set up some parameters
-
+    ) -> OfflinePrecomputedValues<'a> {
         let params = self.params;
         assert!(self.ypir_params.is_simplepir);
 
-        let db_cols = params.instances * params.poly_len;
-        let num_rlwe_outputs = db_cols / params.poly_len;
+        let query_started = Instant::now();
+        let query = self.generate_pseudorandom_query(SEED_0);
+        let mut hint_time = query_started.elapsed();
 
-        // Begin offline precomputation
-
+        let y_constants = generate_y_constants(params);
+        let fake_pack_pub_params = generate_fake_pack_pub_params(params);
         let now = Instant::now();
-        let hint_0: Vec<u64> = self.answer_hint_ring(SEED_0, db_cols);
-        // hint_0 is poly_len x db_cols
-        let simplepir_prep_time_ms = now.elapsed().as_millis();
-        if let Some(measurement) = measurement {
-            measurement.offline.simplepir_prep_time_ms = simplepir_prep_time_ms as usize;
-        }
-
-        let now = Instant::now();
-        let y_constants = generate_y_constants(&params);
-
-        let combined = [&hint_0[..], &vec![0u64; db_cols]].concat();
-        assert_eq!(combined.len(), db_cols * (params.poly_len + 1));
-        let prepacked_lwe = prep_pack_many_lwes(&params, &combined, num_rlwe_outputs);
-
-        let fake_pack_pub_params = generate_fake_pack_pub_params(&params);
-
-        let mut precomp: Precomp = Vec::new();
-        for i in 0..prepacked_lwe.len() {
-            let tup = precompute_pack(
+        let mut precomp = Vec::with_capacity(params.instances);
+        // Finish one output at a time to bound scratch space to one ring.
+        for start in (0..self.db_cols()).step_by(params.poly_len) {
+            let hint_started = Instant::now();
+            let hint = self.multiply_with_db_ring_columns(
+                &query,
+                start..start + params.poly_len,
+                SEED_0,
+            );
+            hint_time += hint_started.elapsed();
+            let prepared = hint
+                .chunks_exact(params.poly_len)
+                .map(|column| prep_pack_lwe(params, column))
+                .collect();
+            drop(hint);
+            precomp.push(precompute_pack(
                 params,
                 params.poly_len_log2,
-                &prepacked_lwe[i],
+                prepared,
                 &fake_pack_pub_params,
                 &y_constants,
-            );
-            precomp.push(tup);
+            ));
         }
-        debug!("Precomp in {} us", now.elapsed().as_micros());
+        if let Some(measurement) = measurement {
+            measurement.offline.simplepir_prep_time_ms = hint_time.as_millis() as usize;
+        }
+        debug!("Hint and packing in {} us", now.elapsed().as_micros());
 
         OfflinePrecomputedValues {
-            hint_0,
+            hint_0: vec![],
             hint_1: vec![],
             pseudorandom_query_1: vec![],
             y_constants,
             smaller_server: None,
-            prepacked_lwe,
-            fake_pack_pub_params,
+            prepacked_lwe: vec![],
+            fake_pack_pub_params: vec![],
             precomp,
         }
     }
@@ -755,7 +791,7 @@ where
             let tup = precompute_pack(
                 params,
                 params.poly_len_log2,
-                &prepacked_lwe[i],
+                prepacked_lwe[i].clone(),
                 &fake_pack_pub_params,
                 &y_constants,
             );
@@ -783,69 +819,85 @@ where
         pack_pub_params_row_1s: &[&[PolyMatrixNTT<'a>]],
         mut measurement: Option<&mut Measurement>,
     ) -> Vec<Vec<u8>> {
-        assert!(self.ypir_params.is_simplepir);
-
-        // Set up some parameters
-
-        let params = self.params;
-
-        let y_constants = &offline_vals.y_constants;
-        let prepacked_lwe = &offline_vals.prepacked_lwe;
-        let precomp = &offline_vals.precomp;
-
-        // RLWE reduced moduli
-        let rlwe_q_prime_1 = params.get_q_prime_1();
-        let rlwe_q_prime_2 = params.get_q_prime_2();
-
-        let db_rows = 1 << (params.db_dim_1 + params.poly_len_log2);
-        let db_cols = params.instances * params.poly_len;
-
-        assert_eq!(first_dim_queries_packed.len(), params.db_rows_padded());
-
-        // Begin online computation
-
         let first_pass = Instant::now();
-        debug!("Performing mul...");
-        let mut intermediate = AlignedMemory64::new(db_cols);
-        fast_batched_dot_product_avx512::<1, T>(
-            &params,
-            intermediate.as_mut_slice(),
-            first_dim_queries_packed,
-            db_rows,
-            self.db(),
-            db_rows,
-            db_cols,
-        );
-        debug!("Done w mul...");
+        let intermediate = self.answer_query(first_dim_queries_packed);
         let first_pass_time_ms = first_pass.elapsed().as_millis();
         if let Some(ref mut m) = measurement {
             m.online.first_pass_time_ms = first_pass_time_ms as usize;
         }
 
         let ring_packing = Instant::now();
-        let num_rlwe_outputs = db_cols / params.poly_len;
-        let packed = pack_many_lwes(
-            &params,
-            &prepacked_lwe,
-            &precomp,
-            intermediate.as_slice(),
-            num_rlwe_outputs,
-            &pack_pub_params_row_1s[0],
-            &y_constants,
-        );
-        debug!("Packed...");
+        let bases = self.simplepir_packing_bases(offline_vals, pack_pub_params_row_1s[0]);
+        let response = self.finish_simplepir_answer(&bases, intermediate.as_slice());
         if let Some(m) = measurement {
             m.online.ring_packing_time_ms = ring_packing.elapsed().as_millis() as usize;
         }
 
-        let mut packed_mod_switched = Vec::with_capacity(packed.len());
-        for ct in packed.iter() {
-            let res = ct.raw();
-            let res_switched = res.switch(rlwe_q_prime_1, rlwe_q_prime_2);
-            packed_mod_switched.push(res_switched);
-        }
+        response
+    }
 
-        packed_mod_switched
+    /// Reuse the packing calculation only within this batch's public parameters.
+    pub fn perform_online_computation_simplepir_batch(
+        &self,
+        packed_queries: &[AlignedMemory64],
+        offline_vals: &OfflinePrecomputedValues<'a>,
+        public_parameters: &[PolyMatrixNTT<'a>],
+    ) -> Vec<Vec<Vec<u8>>> {
+        let bases = self.simplepir_packing_bases(offline_vals, public_parameters);
+        let mut responses = Vec::with_capacity(packed_queries.len());
+        // The database coefficients are shared across three queries per scan.
+        let groups = packed_queries.chunks_exact(3);
+        let remaining = groups.remainder();
+        for group in groups {
+            let queries = [group[0].as_slice(), group[1].as_slice(), group[2].as_slice()];
+            let intermediates = self.multiply_packed_queries(queries);
+            for row in intermediates.as_slice().chunks_exact(self.db_cols()) {
+                responses.push(self.finish_simplepir_answer(&bases, row));
+            }
+        }
+        for query in remaining {
+            let intermediate = self.answer_query(query.as_slice());
+            responses.push(self.finish_simplepir_answer(&bases, intermediate.as_slice()));
+        }
+        responses
+    }
+
+    fn simplepir_packing_bases(
+        &self,
+        offline_vals: &OfflinePrecomputedValues<'a>,
+        public_parameters: &[PolyMatrixNTT<'a>],
+    ) -> Vec<PolyMatrixRaw<'a>> {
+        assert!(self.ypir_params.is_simplepir);
+        let params = self.params;
+        offline_vals
+            .precomp
+            .iter()
+            .map(|(base, values, tables)| {
+                pack_precomp_base(
+                    params,
+                    params.poly_len_log2,
+                    public_parameters,
+                    base,
+                    values,
+                    tables,
+                    &offline_vals.y_constants,
+                )
+            })
+            .collect()
+    }
+
+    fn finish_simplepir_answer(&self, bases: &[PolyMatrixRaw<'a>], intermediate: &[u64]) -> Vec<Vec<u8>> {
+        let params = self.params;
+        assert_eq!(intermediate.len(), bases.len() * params.poly_len);
+        let q_prime_1 = params.get_q_prime_1();
+        let q_prime_2 = params.get_q_prime_2();
+        bases
+            .iter()
+            .zip(intermediate.chunks_exact(params.poly_len))
+            .map(|(base, b_values)| {
+                apply_packing_values(base.clone(), params, b_values).switch(q_prime_1, q_prime_2)
+            })
+            .collect()
     }
 
     pub fn perform_online_computation<const K: usize>(
@@ -1136,7 +1188,11 @@ where
     }
 
     pub fn get_elem(&self, row: usize, col: usize) -> T {
-        self.db()[col * self.db_rows_padded() + row] // stored transposed
+        if row >= self.stored_rows {
+            assert!(row < self.db_rows_padded());
+            return T::default();
+        }
+        self.db()[col * self.stored_rows + row]
     }
 
     pub fn get_row(&self, row: usize) -> Vec<T> {

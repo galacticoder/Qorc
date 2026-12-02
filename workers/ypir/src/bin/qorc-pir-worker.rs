@@ -12,20 +12,22 @@
 //! The worker never learns which row a query selects. That is the whole point of
 //! the scheme, and nothing here inspects or logs a query's contents.
 
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
 
 use spiral_rs::aligned_memory::AlignedMemory64;
 use spiral_rs::params::Params;
 use spiral_rs::poly::PolyMatrixNTT;
 
 use ypir::params::{params_for_scenario_simplepir, GetQPrime};
-use ypir::qorc_spool::{pack_record, wire};
+use ypir::qorc_spool::{pack_record_into, wire, words_for_bytes};
 use ypir::server::{DbRowsPadded, OfflinePrecomputedValues, YServer};
 
 const OP_BUILD: u8 = 1;
 const OP_ANSWER: u8 = 2;
 const OP_INFO: u8 = 3;
 const OP_ANSWER_BATCH: u8 = 4;
+const OP_EXPORT_SPOOL_RECORDS: u8 = 5;
 
 const STATUS_OK: u8 = 0;
 const STATUS_ERROR: u8 = 1;
@@ -34,13 +36,19 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ANSWER_FRAME_BYTES: usize = 760 * 1024;
 const MAX_PUB_PARAM_MATRICES: usize = 64;
 const MAX_BATCH_QUERIES: usize = 16;
+const SPOOL_ROW_BYTES: usize = 16 * 1024;
+const SPOOL_RECORD_BYTES: usize = 132_668;
+const MAX_EXPORTED_RECORDS: usize = 16;
 
 struct Loaded {
     epoch: u32,
-    params: Params,
+    params: &'static Params,
     db_rows: usize,
     db_cols: usize,
     entry_bytes: usize,
+    row_count: usize,
+    server: YServer<'static, u16>,
+    offline: OfflinePrecomputedValues<'static>,
 }
 
 fn read_frame(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
@@ -85,7 +93,7 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 }
 
 /// Builds the database for one epoch from a flat file of fixed size records.
-fn build(payload: &[u8]) -> Result<(Loaded, OfflinePrecomputedValues<'static>), String> {
+fn build(payload: &[u8], loaded: Option<&Loaded>) -> Result<Loaded, String> {
     let epoch = read_u32(payload, 0).ok_or("missing epoch")?;
     let count = read_u32(payload, 4).ok_or("missing count")? as usize;
     let entry_bytes = read_u32(payload, 8).ok_or("missing entry size")? as usize;
@@ -99,21 +107,22 @@ fn build(payload: &[u8]) -> Result<(Loaded, OfflinePrecomputedValues<'static>), 
         return Err("unreasonable entry size".to_string());
     }
 
-    let raw = std::fs::read(path).map_err(|error| format!("cannot read records: {error}"))?;
-    if raw.len() != count * entry_bytes {
-        return Err(format!(
-            "record file is {} bytes, expected {}",
-            raw.len(),
-            count * entry_bytes
-        ));
+    let file = File::open(path).map_err(|error| format!("cannot read records: {error}"))?;
+    let size = file
+        .metadata()
+        .map_err(|error| format!("cannot stat records: {error}"))?
+        .len();
+    let expected = count as u64 * entry_bytes as u64;
+    if size != expected {
+        return Err(format!("record file is {size} bytes, expected {expected}"));
     }
 
-    // Leaked deliberately, the server borrows `Params` for its whole lifetime and
-    // this process holds exactly one database until it is replaced or exits.
-    let params: &'static Params = Box::leak(Box::new(params_for_scenario_simplepir(
-        count.next_power_of_two().max(2048),
-        entry_bytes * 8,
-    )));
+    let padded_rows = count.next_power_of_two().max(2048);
+    // Both the database and its precomputation borrow the shape parameters.
+    let params = loaded
+        .filter(|state| state.db_rows == padded_rows && state.entry_bytes == entry_bytes)
+        .map(|state| state.params)
+        .unwrap_or_else(|| Box::leak(Box::new(params_for_scenario_simplepir(padded_rows, entry_bytes * 8))));
     let pt_bits = (params.pt_modulus as f64).log2().floor() as usize;
     let db_rows = 1usize << (params.db_dim_1 + params.poly_len_log2);
     let db_cols = params.instances * params.poly_len;
@@ -122,50 +131,80 @@ fn build(payload: &[u8]) -> Result<(Loaded, OfflinePrecomputedValues<'static>), 
         return Err(format!("{count} records exceed {db_rows} rows"));
     }
 
-    let mut flat = Vec::with_capacity(db_rows * db_cols);
-    for index in 0..db_rows {
-        if index < count {
-            let start = index * entry_bytes;
-            flat.extend_from_slice(&pack_record(
-                &raw[start..start + entry_bytes],
-                pt_bits,
-                db_cols,
-            ));
-        } else {
-            flat.extend(std::iter::repeat_n(0u16, db_cols));
+    let server = {
+        let mut reader = BufReader::with_capacity(1024 * 1024, file);
+        let mut record = vec![0; entry_bytes];
+        let database = YServer::<u16>::new_simplepir_from_rows(params, count, |row| {
+            reader.read_exact(&mut record)?;
+            pack_record_into(&record, pt_bits, row);
+            Ok::<_, io::Error>(())
+        })
+        .map_err(|error| format!("cannot read records: {error}"))?;
+        if reader
+            .read(&mut [0])
+            .map_err(|error| format!("cannot read records: {error}"))? != 0
+        {
+            return Err("record file grew during build".to_string());
         }
-    }
-
-    let server: &'static YServer<'static, u16> = Box::leak(Box::new(YServer::<u16>::new(
-        params,
-        flat.into_iter(),
-        true,
-        false,
-        true,
-    )));
+        database
+    };
     let offline = server.perform_offline_precomputation_simplepir(None);
 
-    let loaded = Loaded {
+    Ok(Loaded {
         epoch,
-        params: params.clone(),
+        params,
         db_rows,
         db_cols,
         entry_bytes,
-    };
-    SERVER.with(|slot| *slot.borrow_mut() = Some(server));
-    Ok((loaded, offline))
+        row_count: count,
+        server,
+        offline,
+    })
 }
 
-thread_local! {
-    static SERVER: std::cell::RefCell<Option<&'static YServer<'static, u16>>> =
-        const { std::cell::RefCell::new(None) };
+/// Reconstruct public spool records from the already packed snapshot.
+fn export_spool_records(state: &Loaded, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let rows_per_record = SPOOL_RECORD_BYTES.div_ceil(SPOOL_ROW_BYTES);
+    if state.entry_bytes != SPOOL_ROW_BYTES || state.row_count % rows_per_record != 0 ||
+        read_u32(payload, 0) != Some(state.epoch) || payload.len() < 8 ||
+        payload.len() > 4 + 4 * MAX_EXPORTED_RECORDS || payload.len() % 4 != 0
+    {
+        return Err("invalid spool export request".to_string());
+    }
+
+    let indices = payload[4..].chunks_exact(4)
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
+        .collect::<Vec<_>>();
+    if indices.iter().any(|&index| index >= state.row_count / rows_per_record) {
+        return Err("spool record index out of range".to_string());
+    }
+
+    let pt_bits = state.params.pt_modulus.ilog2() as usize;
+    let mut response = vec![0; indices.len() * SPOOL_RECORD_BYTES];
+    for (record, index) in response.chunks_exact_mut(SPOOL_RECORD_BYTES).zip(indices) {
+        for (offset, destination) in record.chunks_mut(SPOOL_ROW_BYTES).enumerate() {
+            let row = index * rows_per_record + offset;
+            let mut pending = 0u32;
+            let mut pending_bits = 0;
+            let columns = words_for_bytes(destination.len(), pt_bits);
+            let mut output = destination.iter_mut();
+            for col in 0..columns {
+                pending |= u32::from(state.server.get_elem(row, col)) << pending_bits;
+                pending_bits += pt_bits;
+                while pending_bits >= 8 {
+                    if let Some(byte) = output.next() {
+                        *byte = pending as u8;
+                    }
+                    pending >>= 8;
+                    pending_bits -= 8;
+                }
+            }
+        }
+    }
+    Ok(response)
 }
 
-fn answer(
-    loaded: &Loaded,
-    offline: &OfflinePrecomputedValues<'static>,
-    payload: &[u8],
-) -> Result<Vec<u8>, String> {
+fn answer(loaded: &Loaded, payload: &[u8]) -> Result<Vec<u8>, String> {
     let epoch = read_u32(payload, 0).ok_or("missing epoch")?;
     if epoch != loaded.epoch {
         return Err(format!("epoch {epoch} is not loaded"));
@@ -174,17 +213,18 @@ fn answer(
     let query_bytes = payload.get(8..8 + query_len).ok_or("truncated query")?;
     let pub_param_bytes = payload.get(8 + query_len..).ok_or("truncated parameters")?;
 
-    let pub_params = wire::decode_matrices(&loaded.params, pub_param_bytes, MAX_PUB_PARAM_MATRICES)
-        .ok_or("malformed expansion parameters")?;
-    answer_query(loaded, offline, query_bytes, &pub_params)
+    let query = decode_query(loaded, query_bytes)?;
+    let pub_params = decode_public_parameters(loaded.params, pub_param_bytes)?;
+    let response = loaded.server.perform_online_computation_simplepir(
+        query.as_slice(),
+        &loaded.offline,
+        &[&pub_params],
+        None,
+    );
+    Ok(encode_answer(&response))
 }
 
-fn answer_query(
-    loaded: &Loaded,
-    offline: &OfflinePrecomputedValues<'static>,
-    query_bytes: &[u8],
-    pub_params: &[PolyMatrixNTT<'_>],
-) -> Result<Vec<u8>, String> {
+fn decode_query(loaded: &Loaded, query_bytes: &[u8]) -> Result<AlignedMemory64, String> {
     let query = wire::decode_u64s(query_bytes).ok_or("malformed query")?;
     if query.len() != loaded.db_rows {
         return Err(format!(
@@ -196,31 +236,36 @@ fn answer_query(
 
     let mut packed = AlignedMemory64::new(loaded.params.db_rows_padded());
     packed.as_mut_slice()[..loaded.db_rows].copy_from_slice(&query);
+    Ok(packed)
+}
 
-    let server = SERVER
-        .with(|slot| *slot.borrow())
-        .ok_or("no database loaded")?;
-    let response = server.perform_online_computation_simplepir(
-        packed.as_slice(),
-        offline,
-        &[pub_params],
-        None,
-    );
+fn decode_public_parameters<'a>(
+    params: &'a Params,
+    bytes: &[u8],
+) -> Result<Vec<PolyMatrixNTT<'a>>, String> {
+    let matrices = wire::decode_matrices(params, bytes, MAX_PUB_PARAM_MATRICES)
+        .ok_or("malformed expansion parameters")?;
+    if matrices.len() != params.poly_len_log2
+        || matrices
+            .iter()
+            .any(|matrix| matrix.rows != 1 || matrix.cols != params.t_exp_left)
+    {
+        return Err("invalid expansion parameter shape".to_string());
+    }
+    Ok(matrices)
+}
 
+fn encode_answer(response: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(response.len() as u32).to_le_bytes());
-    for part in &response {
+    for part in response {
         out.extend_from_slice(&(part.len() as u32).to_le_bytes());
         out.extend_from_slice(part);
     }
-    Ok(out)
+    out
 }
 
-fn answer_batch(
-    loaded: &Loaded,
-    offline: &OfflinePrecomputedValues<'static>,
-    payload: &[u8],
-) -> Result<Vec<u8>, String> {
+fn answer_batch(loaded: &Loaded, payload: &[u8]) -> Result<Vec<u8>, String> {
     let epoch = read_u32(payload, 0).ok_or("missing epoch")?;
     if epoch != loaded.epoch {
         return Err(format!("epoch {epoch} is not loaded"));
@@ -232,12 +277,17 @@ fn answer_batch(
     let pub_param_bytes = payload.get(8 + query_len..).ok_or("truncated parameters")?;
     let queries = wire::decode_batch(query_bytes, MAX_BATCH_QUERIES, MAX_FRAME_BYTES)
         .ok_or("malformed query batch")?;
-    let pub_params = wire::decode_matrices(&loaded.params, pub_param_bytes, MAX_PUB_PARAM_MATRICES)
-        .ok_or("malformed expansion parameters")?;
-    let answers = queries
+    let packed = queries
         .iter()
-        .map(|query| answer_query(loaded, offline, query, &pub_params))
+        .map(|query| decode_query(loaded, query))
         .collect::<Result<Vec<_>, _>>()?;
+    let pub_params = decode_public_parameters(loaded.params, pub_param_bytes)?;
+    let answers = loaded
+        .server
+        .perform_online_computation_simplepir_batch(&packed, &loaded.offline, &pub_params)
+        .iter()
+        .map(|answer| encode_answer(answer))
+        .collect::<Vec<_>>();
     Ok(wire::encode_batch(&answers))
 }
 
@@ -262,33 +312,31 @@ fn main() -> io::Result<()> {
     let mut output = io::stdout().lock();
 
     let mut loaded: Option<Loaded> = None;
-    let mut offline: Option<OfflinePrecomputedValues<'static>> = None;
 
     while let Some(frame) = read_frame(&mut input)? {
         let op = frame[0];
         let payload = &frame[1..];
         let result = match op {
-            OP_BUILD => match build(payload) {
-                Ok((state, values)) => {
+            OP_BUILD => match build(payload, loaded.as_ref()) {
+                Ok(state) => {
                     let response = info(Some(&state));
                     loaded = Some(state);
-                    offline = Some(values);
                     Ok(response)
                 }
                 Err(error) => Err(error),
             },
-            OP_ANSWER => match (loaded.as_ref(), offline.as_ref()) {
-                (Some(state), Some(values)) => {
-                    answer(state, values, payload).and_then(bounded_answer)
-                }
-                _ => Err("no database loaded".to_string()),
+            OP_ANSWER => match loaded.as_ref() {
+                Some(state) => answer(state, payload).and_then(bounded_answer),
+                None => Err("no database loaded".to_string()),
             },
             OP_INFO => Ok(info(loaded.as_ref())),
-            OP_ANSWER_BATCH => match (loaded.as_ref(), offline.as_ref()) {
-                (Some(state), Some(values)) => {
-                    answer_batch(state, values, payload).and_then(bounded_answer)
-                }
-                _ => Err("no database loaded".to_string()),
+            OP_ANSWER_BATCH => match loaded.as_ref() {
+                Some(state) => answer_batch(state, payload).and_then(bounded_answer),
+                None => Err("no database loaded".to_string()),
+            },
+            OP_EXPORT_SPOOL_RECORDS => match loaded.as_ref() {
+                Some(state) => export_spool_records(state, payload),
+                None => Err("no database loaded".to_string()),
             },
             _ => Err(format!("unknown operation {op}")),
         };

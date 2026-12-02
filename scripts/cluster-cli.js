@@ -29,7 +29,6 @@ async function importFromServer(pkg) {
 }
 
 const { program } = await importFromServer('commander');
-const { default: fetch } = await importFromServer('node-fetch');
 const { default: chalk } = await importFromServer('chalk');
 const { default: Table } = await importFromServer('cli-table3');
 

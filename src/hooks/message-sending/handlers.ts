@@ -6,7 +6,6 @@ import { hasPrototypePollutionKeys, isPlainObject, sanitizeMessageId } from '../
 import { EventType } from '../../lib/types/event-types';
 import { blockingSystem } from '../../lib/blocking/blocking-system';
 import {
-  enqueueRetry,
   isPendingRetryExpired,
   pinRetryEntry,
   persistRetryQueue,
@@ -105,6 +104,7 @@ export const createSessionResetRetryHandler = (
   activeAccountRef: React.RefObject<string | null>,
   accountGenerationRef: React.RefObject<number>,
   deletingPeersRef: React.RefObject<ReadonlyMap<string, object>>,
+  enqueuePendingRetry: (peer: string, entry: PendingRetryMessage) => boolean,
 ) => {
   return async (event: Event) => {
     let isCurrent = () => false;
@@ -162,7 +162,7 @@ export const createSessionResetRetryHandler = (
       };
       
       const retryMap = pendingRetryMessagesRef.current;
-      const inserted = enqueueRetry(retryMap, peerUsername, replacementEntry);
+      const inserted = enqueuePendingRetry(peerUsername, replacementEntry);
       if (inserted) pinRetryEntry(replacementEntry);
       try {
         await persistRetryQueue(secureDBRef, retryMap, isCurrent);

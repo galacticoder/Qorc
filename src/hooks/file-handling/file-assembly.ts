@@ -6,30 +6,27 @@ import type { ExtendedFileState } from "../../lib/types/file-types";
 import { deliveryReceiptOutbox } from '../../lib/signals/delivery-receipt-outbox';
 import { PROTOCOL_KEYS } from '../../lib/config/protocol-keys';
 import type { SecureDB } from '../../lib/database/secureDB';
+import { MAX_FILE_SIZE } from '../../lib/constants';
 import { bytesToHex } from '../../../shared/bytes.js';
 
-// Validate all chunks are present
-export const validateAllChunks = (fileEntry: ExtendedFileState): boolean => {
-  for (let i = 0; i < fileEntry.totalChunks; i++) {
-    if (fileEntry.decryptedChunks[i] === null || fileEntry.decryptedChunks[i] === undefined) {
-      return false;
-    }
+function assembleFileBytes(fileEntry: ExtendedFileState): Uint8Array | null {
+  const size = fileEntry.fileSize ?? 0;
+  if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_FILE_SIZE ||
+      fileEntry.decryptedChunks.length !== fileEntry.totalChunks) return null;
+  let total = 0;
+  for (const part of fileEntry.decryptedChunks) {
+    if (!(part instanceof Uint8Array)) return null;
+    total += part.byteLength;
   }
-  return true;
-};
-
-// Assemble file blob from chunks
-export const assembleFileBlob = (fileEntry: ExtendedFileState): Blob | null => {
-  const detectedMime = detectMimeType(fileEntry.safeFilename);
-  try {
-    const parts = (fileEntry.decryptedChunks || [])
-      .filter((part): part is Uint8Array => part instanceof Uint8Array)
-      .map((part) => part as BlobPart);
-    return new Blob(parts, { type: detectedMime });
-  } catch {
-    return null;
+  if (total !== size) return null;
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const part of fileEntry.decryptedChunks as Uint8Array[]) {
+    bytes.set(part, offset);
+    offset += part.byteLength;
   }
-};
+  return bytes;
+}
 
 export const deriveIncomingFileMessageId = async (from: string, wireMessageId: string): Promise<string> => {
   const input = new TextEncoder().encode(`${PROTOCOL_KEYS.INCOMING_FILE_MESSAGE_ID}\0${from}\0${wireMessageId}`);
@@ -46,7 +43,7 @@ export const deriveIncomingFileMessageId = async (from: string, wireMessageId: s
 // Create file message
 export const createFileMessage = (
   fileEntry: ExtendedFileState,
-  fileBlob: Blob,
+  fileSize: number,
   from: string,
   messageId: string,
   toUser?: string,
@@ -62,7 +59,7 @@ export const createFileMessage = (
     isSystemMessage: false,
     type: SignalType.FILE_MESSAGE,
     filename: fileEntry.safeFilename,
-    fileSize: fileBlob.size,
+    fileSize,
     mimeType: detectedMime,
     encrypted: true,
     p2p: fileEntry.transport === 'p2p',
@@ -81,29 +78,18 @@ export const completeFileTransfer = async (
   onNewMessage: (message: Message) => void,
   isCurrent: () => boolean
 ): Promise<{ assembled: boolean; durablySaved: boolean }> => {
-  if (!isCurrent()) return { assembled: false, durablySaved: false };
-  if (!validateAllChunks(fileEntry)) {
-    return { assembled: false, durablySaved: false };
-  }
-
-  const fileBlob = assembleFileBlob(fileEntry);
-  if (!fileBlob) {
-    return { assembled: false, durablySaved: false };
-  }
-  if (!fileEntry.fileSize || fileBlob.size !== fileEntry.fileSize) {
-    return { assembled: false, durablySaved: false };
-  }
-
-  if (!fileEntry.messageId) return { assembled: false, durablySaved: false };
+  if (!isCurrent() || !fileEntry.messageId) return { assembled: false, durablySaved: false };
   const messageId = await deriveIncomingFileMessageId(from, fileEntry.messageId);
   if (!isCurrent()) return { assembled: false, durablySaved: false };
-  const message = createFileMessage(fileEntry, fileBlob, from, messageId, toUser);
+  const fileBytes = assembleFileBytes(fileEntry);
+  if (!fileBytes) return { assembled: false, durablySaved: false };
+  const message = createFileMessage(fileEntry, fileBytes.byteLength, from, messageId, toUser);
   let durablySaved = false;
   let duplicate = false;
   try {
     const saveResult = await secureDB.storeFileMessage(
       { ...message, timestamp: message.timestamp.getTime() },
-      fileBlob
+      fileBytes
     );
     durablySaved = !!saveResult?.success;
     duplicate = !!saveResult?.duplicate;
@@ -113,6 +99,8 @@ export const completeFileTransfer = async (
       });
     }
   } catch {
+  } finally {
+    fileBytes.fill(0);
   }
 
   if (!isCurrent()) {

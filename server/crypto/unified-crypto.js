@@ -5,8 +5,7 @@ import { blake3 } from '@noble/hashes/blake3.js';
 import { sha3_512, shake256 } from '@noble/hashes/sha3.js';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
-import { gcm } from '@noble/ciphers/aes.js';
-import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { hchacha } from '@noble/ciphers/chacha.js';
 import { x25519 } from '@noble/curves/ed25519.js';
 import {
   ML_DSA_87_SECRET_KEY_BYTES,
@@ -15,12 +14,12 @@ import {
   ML_KEM_1024_PUBLIC_KEY_BYTES,
   ML_KEM_1024_SECRET_KEY_BYTES,
   ML_KEM_1024_SHARED_SECRET_BYTES,
+  AEAD_LAYER_TAG_BYTES,
   AES_GCM_NONCE_BYTES,
   HASH_OUTPUT_BYTES,
   POST_QUANTUM_AEAD_NONCE_BYTES,
   WIDE_HASH_OUTPUT_BYTES,
   X25519_KEY_BYTES,
-  XCHACHA20_NONCE_BYTES,
 } from '../../shared/crypto-sizes.js';
 import { ML_KEM_1024_ALGORITHM } from '../utils/crypto-consts.js';
 import { UTF8_ENCODER } from '../utils/encoding.js';
@@ -28,6 +27,8 @@ import { PROTOCOL_KEYS } from '../config/protocol-keys.js';
 import { PostQuantumHash } from '../../shared/post-quantum-hash.js';
 
 const UNIFIED_CRYPTO_MAC_BYTES = UTF8_ENCODER.encode(PROTOCOL_KEYS.UNIFIED_CRYPTO_MAC);
+const CHACHA_SIGMA = Uint32Array.of(0x61707865, 0x3320646e, 0x79622d32, 0x6b206574);
+const EMPTY_AAD = Buffer.alloc(0);
 
 function checkUint8Array(value, label) {
   if (value instanceof Uint8Array) return value;
@@ -53,6 +54,68 @@ class SecureMemory {
   }
   static wipeAll(...buffers) {
     for (const b of buffers) this.wipe(b);
+  }
+}
+
+function deriveXChaChaInputs(key, nonce) {
+  const keyBytes = Buffer.from(key.buffer, key.byteOffset, key.byteLength);
+  const nonceBytes = Buffer.from(nonce.buffer, nonce.byteOffset, nonce.byteLength);
+  const keyWords = new Uint32Array(8);
+  const nonceWords = new Uint32Array(4);
+  const outputWords = new Uint32Array(8);
+  try {
+    for (let i = 0; i < keyWords.length; i++) keyWords[i] = keyBytes.readUInt32LE(i * 4);
+    for (let i = 0; i < nonceWords.length; i++) nonceWords[i] = nonceBytes.readUInt32LE(i * 4);
+    hchacha(CHACHA_SIGMA, keyWords, nonceWords, outputWords);
+    const nativeKey = Buffer.allocUnsafe(HASH_OUTPUT_BYTES);
+    const nativeNonce = Buffer.alloc(12);
+    for (let i = 0; i < outputWords.length; i++) nativeKey.writeUInt32LE(outputWords[i], i * 4);
+    // XChaCha uses a derived key and a 12-byte nonce with four leading zeros.
+    nonceBytes.copy(nativeNonce, 4, 16);
+    return { nativeKey, nativeNonce };
+  } finally {
+    keyWords.fill(0);
+    nonceWords.fill(0);
+    outputWords.fill(0);
+  }
+}
+
+function encryptAeadLayer(algorithm, key, nonce, plaintext, aad) {
+  const cipher = crypto.createCipheriv(algorithm, key, nonce, { authTagLength: AEAD_LAYER_TAG_BYTES });
+  cipher.setAAD(aad);
+  const part = cipher.update(plaintext);
+  let end;
+  let tag;
+  try {
+    end = cipher.final();
+    tag = cipher.getAuthTag();
+    return Buffer.concat([part, end, tag]);
+  } finally {
+    SecureMemory.wipeAll(part, end, tag);
+  }
+}
+
+function decryptAeadLayer(algorithm, key, nonce, ciphertext, aad) {
+  if (ciphertext.length < AEAD_LAYER_TAG_BYTES) throw new Error('Truncated AEAD ciphertext');
+  const cipher = crypto.createDecipheriv(algorithm, key, nonce, { authTagLength: AEAD_LAYER_TAG_BYTES });
+  cipher.setAAD(aad);
+  cipher.setAuthTag(ciphertext.subarray(-AEAD_LAYER_TAG_BYTES));
+  const part = cipher.update(ciphertext.subarray(0, -AEAD_LAYER_TAG_BYTES));
+  let end;
+  try {
+    end = cipher.final();
+    return Buffer.concat([part, end]);
+  } finally {
+    SecureMemory.wipeAll(part, end);
+  }
+}
+
+function ciphertextMac(ciphertext, aad, nonce, key) {
+  const hash = blake3.create({ key });
+  try {
+    return hash.update(ciphertext).update(aad).update(nonce).digest();
+  } finally {
+    hash.destroy();
   }
 }
 
@@ -89,42 +152,24 @@ class PostQuantumAEAD {
       throw new Error('Nonce must be 36 bytes for PostQuantumAEAD (12 AES-GCM + 24 XChaCha20)');
     }
 
-    const aadBytes = aad || Buffer.alloc(0);
+    const aadBytes = aad || EMPTY_AAD;
     const { k1, k2, macKey } = this._deriveDoubleKey(this.key);
 
-    let iv;
     let layer1;
-    let xnonce;
-    let layer2;
-    let macInput;
+    let xchacha;
     let mac;
     try {
-      // AES-256-GCM encryption
-      iv = Uint8Array.from(nonce.subarray(0, AES_GCM_NONCE_BYTES));
-      const cipher = gcm(k1, iv, aadBytes);
-      layer1 = cipher.encrypt(plaintext);
-
-      // XChaCha20-Poly1305 encryption
-      xnonce = Uint8Array.from(nonce.subarray(
-        AES_GCM_NONCE_BYTES,
-        AES_GCM_NONCE_BYTES + XCHACHA20_NONCE_BYTES
-      ));
-      const xchacha = xchacha20poly1305(k2, xnonce, aadBytes);
-      layer2 = xchacha.encrypt(layer1);
-
-      // BLAKE3 MAC
-      macInput = new Uint8Array(layer2.length + aadBytes.length + nonce.length);
-      macInput.set(layer2, 0);
-      macInput.set(aadBytes, layer2.length);
-      macInput.set(nonce, layer2.length + aadBytes.length);
-      mac = blake3(macInput, { key: macKey });
-
-      return {
-        ciphertext: Buffer.from(layer2),
-        tag: Buffer.from(mac)
-      };
+      layer1 = encryptAeadLayer(
+        'aes-256-gcm', k1, nonce.subarray(0, AES_GCM_NONCE_BYTES), plaintext, aadBytes
+      );
+      xchacha = deriveXChaChaInputs(k2, nonce.subarray(AES_GCM_NONCE_BYTES));
+      const ciphertext = encryptAeadLayer(
+        'chacha20-poly1305', xchacha.nativeKey, xchacha.nativeNonce, layer1, aadBytes
+      );
+      mac = ciphertextMac(ciphertext, aadBytes, nonce, macKey);
+      return { ciphertext, tag: Buffer.from(mac) };
     } finally {
-      SecureMemory.wipeAll(k1, k2, macKey, iv, layer1, xnonce, layer2, macInput, mac);
+      SecureMemory.wipeAll(k1, k2, macKey, layer1, xchacha?.nativeKey, xchacha?.nativeNonce, mac);
     }
   }
 
@@ -139,44 +184,30 @@ class PostQuantumAEAD {
       throw new Error('Tag must be 32 bytes (BLAKE3 MAC)');
     }
 
-    const aadBytes = aad || Buffer.alloc(0);
+    const aadBytes = aad || EMPTY_AAD;
     const { k1, k2, macKey } = this._deriveDoubleKey(this.key);
 
-    let macInput;
     let expectedMac;
-    let xnonce;
+    let xchacha;
     let layer1;
-    let iv;
-    let plaintext;
     try {
-      macInput = new Uint8Array(ciphertext.length + aadBytes.length + nonce.length);
-      macInput.set(ciphertext, 0);
-      macInput.set(aadBytes, ciphertext.length);
-      macInput.set(nonce, ciphertext.length + aadBytes.length);
-      expectedMac = blake3(macInput, { key: macKey });
+      expectedMac = ciphertextMac(ciphertext, aadBytes, nonce, macKey);
 
       if (!QuantumHashService.constantTimeCompare(tag, expectedMac)) {
         throw new Error('BLAKE3 MAC verification failed');
       }
 
-      // Decrypt XChaCha20-Poly1305
-      xnonce = Uint8Array.from(nonce.subarray(
-        AES_GCM_NONCE_BYTES,
-        AES_GCM_NONCE_BYTES + XCHACHA20_NONCE_BYTES
-      ));
-      const xchacha = xchacha20poly1305(k2, xnonce, aadBytes);
-      layer1 = xchacha.decrypt(ciphertext);
-
-      // Decrypt AES-256-GCM
-      iv = Uint8Array.from(nonce.subarray(0, AES_GCM_NONCE_BYTES));
-      const decipher = gcm(k1, iv, aadBytes);
-      plaintext = decipher.decrypt(layer1);
-
-      return Buffer.from(plaintext);
+      xchacha = deriveXChaChaInputs(k2, nonce.subarray(AES_GCM_NONCE_BYTES));
+      layer1 = decryptAeadLayer(
+        'chacha20-poly1305', xchacha.nativeKey, xchacha.nativeNonce, ciphertext, aadBytes
+      );
+      return decryptAeadLayer(
+        'aes-256-gcm', k1, nonce.subarray(0, AES_GCM_NONCE_BYTES), layer1, aadBytes
+      );
     } catch (error) {
       throw new Error(`PostQuantumAEAD decryption failed: ${error.message}`);
     } finally {
-      SecureMemory.wipeAll(k1, k2, macKey, macInput, expectedMac, xnonce, layer1, iv, plaintext);
+      SecureMemory.wipeAll(k1, k2, macKey, expectedMac, xchacha?.nativeKey, xchacha?.nativeNonce, layer1);
     }
   }
 

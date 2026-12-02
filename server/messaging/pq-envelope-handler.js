@@ -1287,7 +1287,15 @@ export async function handlePQBinaryCell({ ws, cell, context, handleInnerMessage
 
 // Send a logical message as one or more authenticated fixed-size binary cells.
 export async function sendPQEncryptedResponse(ws, pqSessionIdOrData, payload) {
-  const payloadType = payload?.type || 'unknown';
+  return sendPQEncryptedJson(ws, pqSessionIdOrData, payload?.type || 'unknown', () => JSON.stringify(payload));
+}
+
+export function preparePQSealedBroadcast(envelope) {
+  const json = JSON.stringify({ type: SignalType.SEALED_ENVELOPE, envelope });
+  return (ws, session) => sendPQEncryptedJson(ws, session, SignalType.SEALED_ENVELOPE, () => json);
+}
+
+async function sendPQEncryptedJson(ws, pqSessionIdOrData, payloadType, serialize) {
   if (!isWebSocketOpen(ws)) return false;
 
   const requestedSessionId = typeof pqSessionIdOrData === 'string'
@@ -1302,7 +1310,7 @@ export async function sendPQEncryptedResponse(ws, pqSessionIdOrData, payload) {
   let messageId = null;
   let releaseSendTurn = null;
   try {
-    const innerJson = JSON.stringify(payload);
+    const innerJson = serialize();
     if (typeof innerJson !== 'string') throw new Error('Invalid encrypted response payload');
     plaintext = Buffer.from(innerJson, 'utf8');
     if (plaintext.length < 1 || plaintext.length > getEncryptedResponsePlaintextBudgetBytes()) {

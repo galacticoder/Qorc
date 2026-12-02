@@ -8,8 +8,13 @@ import {
 } from '../constants';
 import { database } from '../tauri-bindings';
 import { blake3 } from '@noble/hashes/blake3.js';
-import { STORAGE_KEY_DOMAINS } from './storage-keys';
+import { STORAGE_KEY_DOMAINS, STORAGE_STORES } from './storage-keys';
 import { bytesToHex } from '../../../shared/bytes.js';
+
+function isConversationRevision(value: unknown): value is string {
+  return typeof value === 'string' &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d{1,20}:\d{1,20}$/.test(value);
+}
 
 export class SQLiteKV {
   private readonly namespace: string;
@@ -56,19 +61,32 @@ export class SQLiteKV {
   }
 
   // Get a binary value
-  async getBinary(store: string, key: string): Promise<Uint8Array | null> {
+  async getBinary(store: string, key: string, file = false): Promise<Uint8Array | null> {
     this.assertCurrent();
     const fullStore = `${this.namespace}_${store}`;
-    const value = await database.getSecure(fullStore, key);
-    this.assertCurrent();
-    return value;
+    const value = await (file ? database.getSecureFile(fullStore, key) : database.getSecure(fullStore, key));
+    try {
+      this.assertCurrent();
+      return value;
+    } catch (error) {
+      value?.fill(0);
+      throw error;
+    }
   }
 
-  async has(store: string, key: string): Promise<boolean> {
+  async has(store: string, key: string, authenticate = false): Promise<boolean> {
     this.assertCurrent();
     const fullStore = `${this.namespace}_${store}`;
-    const result = await database.hasSecure(fullStore, key);
+    const result = await database.hasSecure(fullStore, key, authenticate);
     this.assertCurrent();
+    return result;
+  }
+
+  async conversationRevision(): Promise<string> {
+    this.assertCurrent();
+    const result = await database.conversationRevision(`${this.namespace}_${STORAGE_STORES.MESSAGE_CONVERSATIONS}`);
+    this.assertCurrent();
+    if (!isConversationRevision(result)) throw new Error('Invalid conversation revision');
     return result;
   }
 
@@ -97,7 +115,8 @@ export class SQLiteKV {
     writes: Array<{ store: string; key: string; value: Uint8Array }>,
     deletions: Array<{ store: string; key: string }>,
     nativeContent?: { delete?: string[]; evict?: string[] },
-  ): Promise<void> {
+    conversationRevision?: string,
+  ): Promise<string | undefined> {
     this.assertCurrent();
     const committed = await database.mutateSecure(
       writes.map(({ store, key, value }) => ({
@@ -110,9 +129,15 @@ export class SQLiteKV {
         key,
       })),
       nativeContent,
+      conversationRevision,
     );
     this.assertCurrent();
-    if (!committed) throw new Error('Database quota exceeded');
+    if (committed === false) throw new Error('Database quota exceeded');
+    if (conversationRevision !== undefined) {
+      if (!isConversationRevision(committed)) throw new Error('Invalid conversation revision after write');
+      return committed;
+    }
+    if (committed !== true) throw new Error('Invalid database mutation response');
   }
 
   async selectorsByStorePrefix(prefix: string): Promise<Array<{ store: string; key: string }>> {

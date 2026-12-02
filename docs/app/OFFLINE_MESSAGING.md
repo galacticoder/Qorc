@@ -58,6 +58,9 @@ Code: `server/routing/blind-router.js`.
 
 Each pass, a client fetches a padded 32 KiB cumulative update
 (`spool/tag-index-update`) and reconstructs the complete current tag index.
+The binary format packs consecutive checkpoint row references as runs and
+expands them into the original order before selecting PIR positions. Deploy
+matching clients and servers for this update format.
 The shared 256 KiB checkpoint (`spool/tag-index-base`) refreshes hourly and
 earlier when a cumulative update fills its capacity. Both are shared across
 clients. Requests contain empty objects and carry no client cursor, account,
@@ -74,6 +77,10 @@ a different ordering. Each 132,668-byte logical record is packed into nine
 fixed 16 KiB PIR rows. The native client batches all nine private row queries
 with one expansion-parameter set, the server returns all nine encrypted answers
 through one anonymous request, and the client reconstructs the record locally.
+During a changed snapshot build, the server can reconstruct unchanged records
+from its published worker. It checks that the spool entry still exists and
+verifies the reconstructed bytes against the record digest from the previous
+build. Misses and invalid exports go through the full Redis record validator.
 Tag-index and PIR requests use a dedicated Tor daemon, SOCKS listener, circuit
 pool, and single-request queue. One record is retrieved at a time, so catch-up
 traffic cannot occupy the primary daemon or anonymous queue used by discovery,

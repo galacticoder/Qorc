@@ -1,10 +1,12 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, io, path::PathBuf};
 
 use sha2::{Digest, Sha256};
 #[path = "android-pir-build.rs"]
 mod android_pir;
 #[path = "android-tor-build.rs"]
 mod android_tor;
+#[path = "tor-bundle-layout.rs"]
+mod tor_bundle_layout;
 
 const TOR_BUNDLE_VERSION: &str = "15.0.17";
 
@@ -18,6 +20,21 @@ fn byte_array_literal(bytes: &[u8]) -> String {
 
 fn lowercase_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn compact_tor_bundle(source: &[u8]) -> io::Result<Vec<u8>> {
+    let mut original = tar::Archive::new(flate2::read::GzDecoder::new(source));
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut compact = tar::Builder::new(gzip);
+    for entry in original.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        if tor_bundle_layout::unused_runtime_payload(&path) {
+            continue;
+        }
+        compact.append_data(&mut entry.header().clone(), path, &mut entry)?;
+    }
+    compact.into_inner()?.finish()
 }
 
 fn embedded_tor_bundle(target: &str) -> (&'static str, &'static str, &'static str, &'static str) {
@@ -53,6 +70,7 @@ fn main() {
     );
     println!("cargo:rerun-if-changed=android-tor-build.rs");
     println!("cargo:rerun-if-changed=android-pir-build.rs");
+    println!("cargo:rerun-if-changed=tor-bundle-layout.rs");
     if target.contains("android") {
         android_tor::generate(
             &target,
@@ -119,6 +137,15 @@ fn main() {
             tor_path.display()
         );
 
+        let compact = compact_tor_bundle(&tor_bytes).expect("failed to pack authenticated Tor runtime");
+        let (tor_path, embedded_digest) = if compact.len() < tor_bytes.len() {
+            let path = PathBuf::from(env::var("OUT_DIR").expect("Cargo did not provide OUT_DIR"))
+                .join("tor-runtime.tar.gz");
+            fs::write(&path, &compact).expect("failed to write compact Tor runtime");
+            (path, Sha256::digest(&compact).into())
+        } else {
+            (tor_path, tor_digest)
+        };
         let tor_source_path = format!("{:?}", tor_path.to_string_lossy());
         let tor_generated = format!(
             "pub static EMBEDDED_TOR_BUNDLE: &[u8] = include_bytes!({tor_source_path});\n\
@@ -128,7 +155,7 @@ fn main() {
          pub const EMBEDDED_TOR_BUNDLE_TARGET: &str = {bundle_target:?};\n\
          pub const EMBEDDED_TOR_PLATFORM: &str = {platform:?};\n\
          pub const EMBEDDED_TOR_ARCH: &str = {arch:?};\n",
-            digest = byte_array_literal(&tor_digest),
+            digest = byte_array_literal(&embedded_digest),
             sha256 = expected_tor_sha256,
             version = TOR_BUNDLE_VERSION,
             bundle_target = tor_target,

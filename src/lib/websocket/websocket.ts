@@ -53,7 +53,6 @@ import {
   WEBSOCKET_PERFORM_VALIDATE_UNLINKED_DELIVERY_READY_TIMEOUT_MS,
   WEBSOCKET_CONNECT_NATIVE_TRANSPORT_DELAY_MS,
   WEBSOCKET_RECOVER_FROM_TIMESTAMP_REJECT_DELAY_MS,
-  WEBSOCKET_START_CONNECTIVITY_WATCHDOG_INTERVAL_MS,
   WEBSOCKET_START_SERVER_GATEKEEPER_FLOW_TIMEOUT_MS,
   WEBSOCKET_TOKEN_BATCH_SIGNED_BLINDED_TOKENS_LENGTH_EXPECTED,
   WEBSOCKET_TIMEOUT_MS,
@@ -327,7 +326,6 @@ export class WebSocketConnection {
   private globalRateLimitUntil = 0;
   private _username?: string;
   private lastAuthUsername?: string;
-  private connectivityWatchdog?: ReturnType<typeof setInterval>;
   private accountAuthReplacementConnectionToken: number | null = null;
   private accountAuthReplacementInFlightConnectionToken: number | null = null;
   private bridgeReadyPromise: Promise<void>;
@@ -1704,7 +1702,6 @@ export class WebSocketConnection {
     assertConnectionCurrent();
     this.registerSessionErrorHandler();
     this.queue.scheduleFlush();
-    this.startConnectivityWatchdog();
     this.heartbeat.start();
     this.logConnectionDiagnostic('establish.complete');
   }
@@ -2095,22 +2092,6 @@ export class WebSocketConnection {
       if (this.timestampRecoveryInFlight === recovery) {
         this.timestampRecoveryInFlight = null;
       }
-    }
-  }
-
-  // Start connectivity watchdog
-  private startConnectivityWatchdog(): void {
-    if (this.connectivityWatchdog) return;
-    this.connectivityWatchdog = setInterval(() => {
-      if (this.lifecycleState === 'connected') void this.queue.flush();
-    }, WEBSOCKET_START_CONNECTIVITY_WATCHDOG_INTERVAL_MS);
-  }
-
-  // Stop connectivity watchdog
-  private stopConnectivityWatchdog(): void {
-    if (this.connectivityWatchdog) {
-      clearInterval(this.connectivityWatchdog);
-      this.connectivityWatchdog = undefined;
     }
   }
 
@@ -3574,7 +3555,6 @@ export class WebSocketConnection {
     } else {
       this.resetSessionKeys(true);
     }
-    this.stopConnectivityWatchdog();
     this.heartbeat.stop();
     this.torIntegration.cleanup();
     this.rateLimiter.reset();

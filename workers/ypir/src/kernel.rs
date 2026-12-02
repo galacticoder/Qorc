@@ -5,22 +5,22 @@ use super::server::ToM512;
 pub fn fast_batched_dot_product_avx512<const K: usize, T: Copy>(
     params: &Params,
     c: &mut [u64],
-    a: &[u64],
-    a_elems: usize,
+    queries: [&[u64]; K],
     b_t: &[T], // transposed
     b_rows: usize,
     b_cols: usize,
 ) where
     *const T: ToM512,
 {
-    assert_eq!(a_elems, b_rows);
-
     // debug!("Multiplying {}x{} by {}x{}", K, a_elems, b_rows, b_cols);
 
     let simd_width = 8;
 
-    let chunk_size = (8192 / K.next_power_of_two()).min(a_elems / simd_width);
-    let num_chunks = (a_elems / simd_width) / chunk_size;
+    assert!(queries.iter().all(|query| query.len() >= b_rows));
+    assert_eq!(b_rows % simd_width, 0);
+    assert_eq!(b_t.len(), b_rows * b_cols);
+    let active_vectors = b_rows / simd_width;
+    let chunk_size = 8192 / K.next_power_of_two();
     // debug!("k_chunk_size: {}, k_num_chunks: {}", chunk_size, num_chunks);
 
     let j_chunk_size = 1;
@@ -35,15 +35,11 @@ pub fn fast_batched_dot_product_avx512<const K: usize, T: Copy>(
     let res_mut_slc = c;
 
     unsafe {
-        let mut a_slcs: [&[u64]; K] = [&[]; K];
-        for (slc_mut, chunk) in a_slcs.iter_mut().zip(a.chunks_exact(a.len() / K)) {
-            *slc_mut = chunk;
-        }
-
         // let a_ptr = a.as_ptr();
         let b_ptr = b_t.as_ptr();
 
-        for k_outer in 0..num_chunks {
+        for start in (0..active_vectors).step_by(chunk_size) {
+            let end = (start + chunk_size).min(active_vectors);
             for j_outer in 0..j_num_chunks {
                 for j_inner in 0..j_chunk_size {
                     let j = j_outer * j_chunk_size + j_inner;
@@ -52,15 +48,15 @@ pub fn fast_batched_dot_product_avx512<const K: usize, T: Copy>(
                     let mut total_sum_hi = [crate::m512::zero(); K];
                     let mut tmp = [crate::m512::zero(); K];
 
-                    for k_inner in 0..chunk_size {
-                        let k = simd_width * (k_outer * chunk_size + k_inner);
+                    for vector_index in start..end {
+                        let k = simd_width * vector_index;
 
                         let a_idx = k;
                         let b_idx = j * b_rows + k;
                         let b_val_simd = b_ptr.add(b_idx).to_m512();
 
                         for batch in 0..K {
-                            tmp[batch] = crate::m512::load(a_slcs[batch].as_ptr().add(a_idx));
+                            tmp[batch] = crate::m512::load(queries[batch].as_ptr().add(a_idx));
                         }
 
                         for batch in 0..K {

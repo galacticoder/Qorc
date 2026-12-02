@@ -22,7 +22,6 @@ import { hasExactPlainObjectKeys } from '../utils/validation.js';
 import { PROTOCOL_KEYS } from '../config/protocol-keys.js';
 import { recordDeliveryExpired, recordDeliveryRetry, withoutStorageTelemetry } from '../telemetry/server-telemetry.js';
 
-import { SignalType } from '../signals.js';
 import { SEALED_STANDARD_CIPHERTEXT_BYTES, validateSealedEnvelope } from './sealed-sender.js';
 import { SPOOL_DETECTION_PROBE_BYTES, SPOOL_TAG_BYTES,
   untargetedProbeHex,
@@ -39,6 +38,7 @@ import {
   SEALED_NONCE_BYTES,
 } from '../../shared/crypto-sizes.js';
 import { BASE64URL_32_RE } from '../../shared/patterns.js';
+import { SPOOL_PIR_RECORD_BYTES } from '../../shared/spool-pir-layout.js';
 
 export {
   createSignedGlobalMixPublication,
@@ -1102,8 +1102,9 @@ const TRIM_EXPIRED_GLOBAL_SPOOL_SCRIPT = `
   end
 
   local storedTotalBytes = redis.call('GET', bytesKey)
-  local totalBytes = tonumber(storedTotalBytes or '0')
-  if not storedTotalBytes then
+  local totalBytes = tonumber(storedTotalBytes)
+  local needsRepair = not totalBytes or totalBytes < 0
+  if needsRepair then
     totalBytes = 0
     for _, existingMember in ipairs(redis.call('ZRANGE', spool, 0, -1)) do
       totalBytes = totalBytes + indexedBytes(existingMember)
@@ -1124,6 +1125,14 @@ const TRIM_EXPIRED_GLOBAL_SPOOL_SCRIPT = `
   if count == 0 then
     redis.call('DEL', bytesKey)
   else
+    if removed == 0 and not needsRepair then
+      local newest = redis.call('ZREVRANGE', spool, 0, 0, 'WITHSCORES')
+      -- Keep both keys through the newest row's retention deadline and a grace period.
+      local requiredLease = math.max(0, math.floor((tonumber(newest[2]) - tonumber(oldestAllowed)) / 1000)) + 60000
+      if redis.call('PTTL', spool) >= requiredLease and redis.call('PTTL', bytesKey) >= requiredLease then
+        return { removed, count, totalBytes }
+      end
+    end
     redis.call('SET', bytesKey, totalBytes, 'EX', indexTtl)
     redis.call('EXPIRE', spool, indexTtl)
   end
@@ -1132,9 +1141,10 @@ const TRIM_EXPIRED_GLOBAL_SPOOL_SCRIPT = `
 
 async function trimExpiredGlobalMixSpool(client, now = Date.now()) {
   const oldestAllowed = ((now - (GLOBAL_MIX_SPOOL_TTL_SECONDS * 1000)) * 1000);
-  const result = await client.eval(
-    TRIM_EXPIRED_GLOBAL_SPOOL_SCRIPT,
-    2,
+  if (typeof client.trimQorcGlobalSpool !== 'function') {
+    client.defineCommand('trimQorcGlobalSpool', { numberOfKeys: 2, lua: TRIM_EXPIRED_GLOBAL_SPOOL_SCRIPT });
+  }
+  const result = await client.trimQorcGlobalSpool(
     PROTOCOL_KEYS.MIXNET_SPOOL_INDEX_REDIS,
     PROTOCOL_KEYS.MIXNET_SPOOL_BYTES_REDIS,
     oldestAllowed,
@@ -1185,6 +1195,12 @@ async function tryLocalBroadcastDelivery(sealedEnvelope, generation) {
   }
 
   let delivered = 0;
+  let preparedBroadcast;
+  const prepareBroadcast = () => {
+    preparedBroadcast ??= import('../messaging/pq-envelope-handler.js')
+      .then(({ preparePQSealedBroadcast }) => preparePQSealedBroadcast(sealedEnvelope));
+    return preparedBroadcast;
+  };
   const drainDeadline = Date.now() + LOCAL_BROADCAST_DRAIN_BUDGET_MS;
   for (let offset = 0; offset < socketIds.length; offset += LOCAL_BROADCAST_CONCURRENCY) {
     if (generation !== globalMixDeliveryGeneration) return delivered;
@@ -1244,7 +1260,7 @@ async function tryLocalBroadcastDelivery(sealedEnvelope, generation) {
           LOCAL_BROADCAST_WAIT_BUDGET_MS,
           Math.max(1, drainDeadline - Date.now())
         );
-        const delivery = sendFlowControlledBroadcast(ws, () => sendToSocket(ws, sealedEnvelope)).then((didDeliver) => {
+        const delivery = sendFlowControlledBroadcast(ws, () => sendToSocket(ws, prepareBroadcast)).then((didDeliver) => {
           if (didDeliver && generation === globalMixDeliveryGeneration && ws.readyState === 1) {
             ws._lastBlindBroadcastSentAt = Date.now();
           }
@@ -1338,7 +1354,85 @@ function startGlobalMixPublicationDrain() {
   void drainPromise.then(finish, finish);
 }
 
-export async function readGlobalMixPirSnapshot(now = Date.now(), published = null) {
+function spoolRecordDigest(record) {
+  return Buffer.from(blake3(record, { dkLen: HASH_OUTPUT_BYTES })).toString('hex');
+}
+
+async function* readPirSpoolRecords(client, rows, digests, published, readPreviousRecords) {
+  const previousPositions = published?.digests && readPreviousRecords
+    ? new Map(published.ids.map((id, position) => [id, position]))
+    : null;
+  for (let offset = 0; offset < rows.length; offset += GLOBAL_MIX_SPOOL_READ_BATCH) {
+    const batch = rows.slice(offset, offset + GLOBAL_MIX_SPOOL_READ_BATCH);
+    const entryKeys = batch.map(({ id }) => `${PROTOCOL_KEYS.MIXNET_SPOOL_ENTRY_REDIS_PREFIX}${id}`);
+    const reused = new Map();
+    let exported = null;
+    if (previousPositions) {
+      const positions = [];
+      batch.forEach(({ id, tag, probe }, index) => {
+        const position = previousPositions.get(id);
+        if (position !== undefined && published.tags[position] === tag && published.probes[position] === probe) {
+          reused.set(index, positions.length);
+          positions.push(position);
+        }
+      });
+      if (positions.length) {
+        const existing = await client.exists(...entryKeys.filter((_key, index) => reused.has(index)));
+        if (existing === positions.length) {
+          exported = await readPreviousRecords(positions);
+        }
+        if (!Buffer.isBuffer(exported) || exported.length !== positions.length * SPOOL_PIR_RECORD_BYTES ||
+            positions.some((position, index) => spoolRecordDigest(exported.subarray(
+              index * SPOOL_PIR_RECORD_BYTES, (index + 1) * SPOOL_PIR_RECORD_BYTES
+            )) !== published.digests[position])) {
+          if (Buffer.isBuffer(exported)) exported.fill(0);
+          exported = null;
+          reused.clear();
+        }
+      }
+    }
+    try {
+      const missingKeys = entryKeys.filter((_key, index) => !reused.has(index));
+      const raw = missingKeys.length ? await client.mget(...missingKeys) : [];
+      if (!Array.isArray(raw) || raw.length !== missingKeys.length) {
+        throw new Error('invalid_global_mix_spool_read');
+      }
+      let missingIndex = 0;
+      for (const [index, row] of batch.entries()) {
+        const exportIndex = reused.get(index);
+        let record;
+        if (exportIndex !== undefined) {
+          const start = exportIndex * SPOOL_PIR_RECORD_BYTES;
+          record = exported.subarray(start, start + SPOOL_PIR_RECORD_BYTES);
+          digests.push(published.digests[previousPositions.get(row.id)]);
+        } else {
+          const value = raw[missingIndex];
+          raw[missingIndex++] = null;
+          if (typeof value !== 'string') throw new Error('global_mix_spool_entry_expired_during_pir_build');
+          const stored = parseGlobalSpoolStoredEntry(value, row);
+          if (!stored) throw new Error('invalid_global_mix_spool_entry');
+          const { ephemeralKey, nonce, ciphertext } = stored.envelope;
+          record = Buffer.concat([
+            Buffer.from(ephemeralKey, 'base64'),
+            Buffer.from(nonce, 'base64'),
+            Buffer.from(ciphertext, 'base64')
+          ]);
+          digests.push(spoolRecordDigest(record));
+        }
+        try {
+          yield record;
+        } finally {
+          record.fill(0);
+        }
+        await setImmediate();
+      }
+    } finally {
+      exported?.fill(0);
+    }
+  }
+}
+
+export async function readGlobalMixPirSnapshot(now, published, stageRecords, readPreviousRecords) {
   return withRedisClient(async (client) => {
     await trimExpiredGlobalMixSpool(client, now);
     const oldestReadable = (
@@ -1361,62 +1455,29 @@ export async function readGlobalMixPirSnapshot(now = Date.now(), published = nul
       tags: rows.map((row) => row.tag),
       probes: rows.map((row) => row.probe)
     };
-    // The row ID commits to the full envelope. A matching ordered index can reuse
-    // the already validated worker snapshot without fetching its ciphertexts.
+    
     if (published?.ids.length === rows.length && rows.every((row, position) =>
       row.id === published.ids[position] &&
       row.tag === published.tags[position] &&
       row.probe === published.probes[position]
     )) return { ...index, records: null };
 
-    const records = [];
-    try {
-      for (let offset = 0; offset < rows.length; offset += GLOBAL_MIX_SPOOL_READ_BATCH) {
-        const batch = rows.slice(offset, offset + GLOBAL_MIX_SPOOL_READ_BATCH);
-        const raw = await client.mget(
-          ...batch.map((row) => `${PROTOCOL_KEYS.MIXNET_SPOOL_ENTRY_REDIS_PREFIX}${row.id}`)
-        );
-        if (!Array.isArray(raw) || raw.length !== batch.length) {
-          throw new Error('invalid_global_mix_spool_read');
-        }
-        for (let index = 0; index < raw.length; index += 1) {
-          if (typeof raw[index] !== 'string') {
-            throw new Error('global_mix_spool_entry_expired_during_pir_build');
-          }
-          const stored = parseGlobalSpoolStoredEntry(raw[index], batch[index]);
-          if (!stored) throw new Error('invalid_global_mix_spool_entry');
-          const envelope = stored.envelope;
-          records.push(Buffer.concat([
-            Buffer.from(envelope.ephemeralKey, 'base64'),
-            Buffer.from(envelope.nonce, 'base64'),
-            Buffer.from(envelope.ciphertext, 'base64')
-          ]));
-          raw[index] = null;
-          await setImmediate();
-        }
-      }
-    } catch (error) {
-      for (const record of records) record.fill(0);
-      throw error;
-    }
-    return { ...index, records };
+    const digests = [];
+    if (rows.length > 0) await stageRecords(readPirSpoolRecords(client, rows, digests, published, readPreviousRecords));
+    return { ...index, digests, records: rows.length };
   });
 }
 
 // Send envelope to socket
-async function sendToSocket(ws, sealedEnvelope) {
+async function sendToSocket(ws, prepareBroadcast) {
   const pqSessionId = ws._pqSessionId;
 
   if (pqSessionId) {
-    const { sendPQEncryptedResponse } = await import('../messaging/pq-envelope-handler.js');
+    const send = await prepareBroadcast();
     const session = ws._pqSessionData;
 
     if (session?.sessionId === pqSessionId) {
-      const messageWrapper = {
-        type: SignalType.SEALED_ENVELOPE,
-        envelope: sealedEnvelope
-      };
-      return sendPQEncryptedResponse(ws, session, messageWrapper);
+      return send(ws, session);
     }
   }
 

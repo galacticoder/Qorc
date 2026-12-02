@@ -15,6 +15,7 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
@@ -32,6 +33,14 @@ pub struct DatabaseManager {
     store_prefix: String,
     account_owner: String,
     quota_usage: Mutex<QuotaUsageCache>,
+    conversation_revision: AtomicU64,
+    conversation_revision_id: uuid::Uuid,
+}
+
+enum DatabaseMutation {
+    Committed(Option<String>),
+    QuotaExceeded,
+    ConversationChanged,
 }
 
 #[derive(Default)]
@@ -170,6 +179,8 @@ impl DatabaseManager {
             store_prefix: String::new(),
             account_owner: String::new(),
             quota_usage: Mutex::new(QuotaUsageCache::default()),
+            conversation_revision: AtomicU64::new(0),
+            conversation_revision_id: uuid::Uuid::new_v4(),
         })
     }
 
@@ -205,6 +216,34 @@ impl DatabaseManager {
 
     fn is_renderer_file_store(&self, store: &str) -> bool {
         store.strip_prefix(self.store_prefix.as_str()) == Some("files")
+    }
+
+    fn is_conversation_store(&self, store: &str) -> bool {
+        store.strip_prefix(self.store_prefix.as_str()) == Some("msgconv")
+    }
+
+    fn note_conversation_write(&self, changed: bool) {
+        if changed {
+            self.conversation_revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn read_conversation_data_version(conn: &Connection) -> QorcResult<i64> {
+        conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|error| QorcError::StorageInitFailed(format!("DB revision query failed: {error}")))
+    }
+
+    fn conversation_stamp(&self, data_version: i64) -> String {
+        format!(
+            "{}:{}:{data_version}",
+            self.conversation_revision_id,
+            self.conversation_revision.load(Ordering::Relaxed)
+        )
+    }
+
+    fn read_conversation_stamp(&self) -> QorcResult<String> {
+        let conn = self.conn.lock();
+        Ok(self.conversation_stamp(Self::read_conversation_data_version(&conn)?))
     }
 
     fn validate_native_message_id(message_id: &str) -> QorcResult<()> {
@@ -378,6 +417,7 @@ impl DatabaseManager {
             params![store, key, bundle, now, now],
         )
         .map_err(|e| QorcError::EncryptionFailed(format!("DB save failed: {}", e)))?;
+        self.note_conversation_write(self.is_conversation_store(store));
         drop(conn);
         self.invalidate_quota_usage();
 
@@ -444,6 +484,7 @@ impl DatabaseManager {
         transaction
             .commit()
             .map_err(|e| QorcError::EncryptionFailed(format!("DB commit failed: {}", e)))?;
+        self.note_conversation_write(self.is_conversation_store(store));
         usage.account_total = next_account_total;
         if next_total == 0 {
             usage.store_totals.remove(store);
@@ -499,16 +540,19 @@ impl DatabaseManager {
         transaction
             .commit()
             .map_err(|e| QorcError::EncryptionFailed(format!("DB commit failed: {}", e)))?;
+        self.note_conversation_write(entries.iter().any(|(store, _, _)| self.is_conversation_store(store)) ||
+            deletions.iter().any(|(store, _)| self.is_conversation_store(store)));
         drop(conn);
         self.invalidate_quota_usage();
         Ok(())
     }
 
-    pub fn mutate_secure_batch_with_quotas(
+    fn mutate_secure_batch_with_quotas(
         &self,
         entries: &[(&str, &str, &[u8])],
         deletions: &[(&str, &str)],
-    ) -> QorcResult<bool> {
+        expected_conversation_revision: Option<&str>,
+    ) -> QorcResult<DatabaseMutation> {
         let mut mutation_targets = HashSet::with_capacity(entries.len() + deletions.len());
         for target in entries
             .iter()
@@ -532,6 +576,19 @@ impl DatabaseManager {
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| QorcError::EncryptionFailed(format!("DB transaction failed: {}", e)))?;
+        let conversations_changed = mutation_targets.iter().any(|(store, _)| self.is_conversation_store(store));
+        let data_version = if let Some(expected) = expected_conversation_revision {
+            if !conversations_changed {
+                return Err(QorcError::InvalidArgument("A guarded write must change a conversation".to_string()));
+            }
+            let data_version = Self::read_conversation_data_version(&transaction)?;
+            if self.conversation_stamp(data_version) != expected {
+                return Ok(DatabaseMutation::ConversationChanged);
+            }
+            Some(data_version)
+        } else {
+            None
+        };
         let mut usage = self.quota_usage.lock();
         Self::refresh_quota_usage(&transaction, &mut usage)?;
         let account_total = usage.account_total;
@@ -583,7 +640,7 @@ impl DatabaseManager {
         if next_account_total > DB_ACCOUNT_QUOTA_MAX_BYTES as i64
             && next_account_total > account_total
         {
-            return Ok(false);
+            return Ok(DatabaseMutation::QuotaExceeded);
         }
         let mut next_store_totals = HashMap::with_capacity(stores.len());
         for store in stores {
@@ -600,7 +657,7 @@ impl DatabaseManager {
                 DB_RENDERER_STORE_QUOTA_BYTES
             } as i64;
             if next > quota && next > current {
-                return Ok(false);
+                return Ok(DatabaseMutation::QuotaExceeded);
             }
             next_store_totals.insert(store.to_string(), next);
         }
@@ -631,6 +688,7 @@ impl DatabaseManager {
         transaction
             .commit()
             .map_err(|e| QorcError::EncryptionFailed(format!("DB commit failed: {}", e)))?;
+        self.note_conversation_write(conversations_changed);
         usage.account_total = next_account_total;
         for (store, total) in next_store_totals {
             if total == 0 {
@@ -639,7 +697,7 @@ impl DatabaseManager {
                 usage.store_totals.insert(store, total);
             }
         }
-        Ok(true)
+        Ok(DatabaseMutation::Committed(data_version.map(|version| self.conversation_stamp(version))))
     }
 
     /// Read
@@ -778,6 +836,7 @@ impl DatabaseManager {
             params![store, key],
         )
         .map_err(|e| QorcError::StorageInitFailed(format!("DB delete failed: {}", e)))?;
+        self.note_conversation_write(self.is_conversation_store(store));
         drop(conn);
         self.invalidate_quota_usage();
         Ok(())
@@ -1032,7 +1091,9 @@ pub async fn db_get_secure(
     state: State<'_, AppState>,
     store: String,
     key: String,
-) -> Result<Option<String>, String> {
+    binary: Option<bool>,
+    revision_only: Option<bool>,
+) -> Result<tauri::ipc::Response, String> {
     if !db_name_valid(&store) || !db_name_valid(&key) {
         return Err(reject_db_name());
     }
@@ -1042,21 +1103,38 @@ pub async fn db_get_secure(
         .inner()
         .database()
         .ok_or_else(|| "Database not initialized".to_string())?;
-    if !db.renderer_store_allowed(&store) {
+    let binary = binary.unwrap_or(false);
+    let revision_only = revision_only.unwrap_or(false);
+    if !db.renderer_store_allowed(&store) || (binary && !db.is_renderer_file_store(&store)) ||
+        (revision_only && !db.is_conversation_store(&store)) {
         return Err(reject_db_name());
     }
+    if revision_only {
+        let stamp = run_database_task(move || db.read_conversation_stamp()).await?;
+        return serde_json::to_string(&stamp)
+            .map(tauri::ipc::Response::new)
+            .map_err(|_| "Database response could not be encoded".to_string());
+    }
     let value = run_database_task(move || db.get_secure(&store, &key)).await?;
-    Ok(value.map(|bytes| {
+    if binary {
+        let response = value.map(|mut bytes| std::mem::take(&mut *bytes)).unwrap_or_default();
+        return Ok(tauri::ipc::Response::new(response));
+    }
+    let encoded = value.map(|bytes| {
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes.as_slice())
-    }))
+    });
+    serde_json::to_string(&encoded)
+        .map(tauri::ipc::Response::new)
+        .map_err(|_| "Database response could not be encoded".to_string())
 }
 
-/// Check whether a secure key exists without returning or decrypting its value.
+/// Check whether a secure key exists, optionally verifying its value before replying.
 #[tauri::command]
 pub async fn db_has_secure(
     state: State<'_, AppState>,
     store: String,
     key: String,
+    authenticate: Option<bool>,
 ) -> Result<bool, String> {
     if !db_name_valid(&store) || !db_name_valid(&key) {
         return Err(reject_db_name());
@@ -1070,7 +1148,13 @@ pub async fn db_has_secure(
     if !db.renderer_store_allowed(&store) {
         return Err(reject_db_name());
     }
-    run_database_task(move || db.has_secure(&store, &key)).await
+    run_database_task(move || {
+        if authenticate.unwrap_or(false) {
+            Ok(db.get_secure(&store, &key)?.is_some_and(|value| !value.is_empty()))
+        } else {
+            db.has_secure(&store, &key)
+        }
+    }).await
 }
 
 /// List bounded key selectors without decrypting or returning every value.
@@ -1123,7 +1207,11 @@ pub async fn db_scan_secure_keys(
 pub async fn db_mutate_secure(
     state: State<'_, AppState>,
     mutation_json: String,
-) -> Result<bool, String> {
+    conversation_revision: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if conversation_revision.as_ref().is_some_and(|value| value.len() > 96) {
+        return Err("Invalid conversation revision".to_string());
+    }
     let DbMutationRequest {
         writes,
         deletions,
@@ -1230,10 +1318,15 @@ pub async fn db_mutate_secure(
                     .map(|key| (native_content_store.as_str(), key)),
             )
             .collect::<Vec<_>>();
-        db.mutate_secure_batch_with_quotas(&write_refs, &deletion_refs)
+        db.mutate_secure_batch_with_quotas(&write_refs, &deletion_refs, conversation_revision.as_deref())
     })
     .await?;
-    Ok(committed)
+    match committed {
+        DatabaseMutation::Committed(Some(revision)) => Ok(serde_json::Value::String(revision)),
+        DatabaseMutation::Committed(None) => Ok(serde_json::Value::Bool(true)),
+        DatabaseMutation::QuotaExceeded => Ok(serde_json::Value::Bool(false)),
+        DatabaseMutation::ConversationChanged => Err("Conversation changed before commit".to_string()),
+    }
 }
 
 /// Delete a key
@@ -1257,4 +1350,45 @@ pub async fn db_delete(
     }
     run_database_task(move || db.delete(&store, &key)).await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod conversation_revision_tests {
+    use super::*;
+
+    #[test]
+    fn guarded_conversation_writes_are_atomic_and_reject_external_revisions() {
+        let directory = std::env::temp_dir().join(format!("qorc-db-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("account.sqlite3");
+        let mut db = DatabaseManager::new(path.clone(), &[7; 32]).unwrap();
+        let mut second = DatabaseManager::new(path, &[7; 32]).unwrap();
+        for database in [&mut db, &mut second] {
+            database.set_account_context("owner_".to_string(), "owner".to_string());
+        }
+
+        let old = db.read_conversation_stamp().unwrap();
+        db.set_secure("owner_data", "unrelated", b"value").unwrap();
+        assert_eq!(old, db.read_conversation_stamp().unwrap());
+        let guarded = [("owner_msgconv", "peer:001", &b"messages"[..]),
+                       ("owner_data", "retry", &b"durable"[..])];
+        let result = db.mutate_secure_batch_with_quotas(&guarded, &[], Some(&old)).unwrap();
+        let DatabaseMutation::Committed(Some(latest)) = result else { panic!("guarded write did not commit") };
+        assert_eq!(latest, db.read_conversation_stamp().unwrap());
+        assert_ne!(old, latest);
+
+        second.set_secure("owner_msgconv", "peer:001", b"external").unwrap();
+        let stale_write = [("owner_msgconv", "peer:001", &b"stale"[..]),
+                           ("owner_data", "retry", &b"wrong"[..])];
+        let result = db.mutate_secure_batch_with_quotas(&stale_write, &[], Some(&latest)).unwrap();
+        assert!(matches!(result, DatabaseMutation::ConversationChanged));
+        assert_eq!(&**db.get_secure("owner_msgconv", "peer:001").unwrap().unwrap(), b"external");
+        assert_eq!(&**db.get_secure("owner_data", "retry").unwrap().unwrap(), b"durable");
+        db.delete("owner_msgconv", "peer:001").unwrap();
+        assert_ne!(latest, db.read_conversation_stamp().unwrap());
+
+        drop(second);
+        drop(db);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

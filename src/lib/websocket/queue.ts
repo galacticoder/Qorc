@@ -8,7 +8,6 @@ import {
   MAX_PENDING_QUEUE,
   MAX_PENDING_QUEUE_BYTES,
   OUTBOUND_RETRY_MAX_AGE_MS,
-  QUEUE_FLUSH_INTERVAL_MS,
   RATE_LIMIT_BACKOFF_MS,
   QUEUE_ENTRY_ATTEMPT_MINIMUM,
 } from '../constants';
@@ -82,16 +81,24 @@ export class WebSocketQueue {
   // Schedule a flush of the pending queue
   scheduleFlush(delayMs?: number): void {
     this.pruneExpired();
-    if (this.pendingQueue.length === 0) return;
+    if (this.pendingQueue.length === 0) {
+      this.cancelFlushTimer();
+      return;
+    }
 
     const now = Date.now();
     const nextDue = Math.max(0, this.pendingQueue[0].flushAfter - now);
-    const effectiveDelay = delayMs !== undefined ? delayMs : Math.min(QUEUE_FLUSH_INTERVAL_MS, nextDue);
+    const earliestExpiry = this.pendingQueue.reduce(
+      (earliest, entry) => Math.min(earliest, entry.createdAt + OUTBOUND_RETRY_MAX_AGE_MS),
+      Number.POSITIVE_INFINITY
+    );
+    const effectiveDelay = this.getLifecycleState() === 'connected'
+      ? Math.min(delayMs ?? nextDue, earliestExpiry - now)
+      : earliestExpiry - now;
     const dueAt = now + Math.max(0, effectiveDelay);
     if (this.flushTimer) {
       if (this.flushTimerDueAt !== null && this.flushTimerDueAt <= dueAt) return;
-      clearTimeout(this.flushTimer);
-      this.flushTimer = undefined;
+      this.cancelFlushTimer();
     }
 
     this.flushTimerDueAt = dueAt;
@@ -105,12 +112,14 @@ export class WebSocketQueue {
   // Flush the pending queue
   async flush(): Promise<void> {
     this.pruneExpired();
-    if (this.flushInFlight || this.pendingQueue.length === 0) {
+    if (this.pendingQueue.length === 0) {
+      this.cancelFlushTimer();
       return;
     }
+    if (this.flushInFlight) return;
 
     if (this.getLifecycleState() !== 'connected') {
-      this.scheduleFlush(500);
+      this.scheduleFlush();
       return;
     }
 
@@ -146,7 +155,7 @@ export class WebSocketQueue {
       }
     } finally {
       this.flushInFlight = false;
-      if (this.pendingQueue.length > 0 && this.getLifecycleState() === 'connected') {
+      if (this.pendingQueue.length > 0) {
         this.scheduleFlush();
       }
     }
@@ -172,14 +181,17 @@ export class WebSocketQueue {
     return entry;
   }
 
-  // Clear the pending queue
-  clear(): void {
-    this.lifecycleGeneration += 1;
+  private cancelFlushTimer(): void {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = undefined;
     }
     this.flushTimerDueAt = null;
+  }
+
+  clear(): void {
+    this.lifecycleGeneration += 1;
+    this.cancelFlushTimer();
     this.pendingQueue = [];
     this.pendingBytes = 0;
   }

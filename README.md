@@ -122,7 +122,7 @@ advanced or multi-host deployments, but a normal single host server should use
 Building the desktop application has additional requirements that are not
 needed for a Docker server or for an installed Qorc app:
 
-- Node.js 22 or newer for the server runtime.
+- Node.js 22 or newer for the server runtime. The Docker server uses Node.js 24 for native ML-DSA-87 sign-in verification.
 - pnpm through Corepack (`corepack enable pnpm`).
 - Rust and Cargo.
 - On Linux, the Tauri/GTK development stack, `dpkg-deb`, `patchelf`, and a
@@ -390,10 +390,11 @@ cryptography, retry, and cleanup architecture is in [Calling](docs/app/CALLING.m
 
 Linux and Windows desktop releases embed the target-matched Tor Expert Bundle
 and PIR client into `qorc` or `qorc.exe`. The build refuses to compile unless the
-vendored Tor archive matches its release-pinned SHA-256, and hashes the PIR
-client with BLAKE3 into the binary. Both digests are re-checked at runtime before
-either artifact is materialized on disk, so a tampered on-disk copy cannot be
-launched. Tor is unpacked into the private app-data directory during native
+vendored Tor archive matches its release-pinned SHA-256. The build then removes
+archive entries the runtime already ignores and embeds the resulting archive
+with its own SHA-256. The PIR client is embedded with its BLAKE3 digest. Runtime
+verification checks both embedded digests before extraction and verifies the
+installed runtime files. Tor is unpacked into the private app-data directory during native
 startup, so end users do not install Tor separately and the app never downloads
 Tor executable code at runtime. Vendored Tor provenance and update instructions
 are in

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
-const SNAPSHOT_INTERVAL_MS = 2_000;
+const SNAPSHOT_INTERVAL_MS = 10_000;
 const OPERATION_WINDOW_MS = 60_000;
 const OPERATION_SAMPLE_LIMIT = 8_192;
 const TELEMETRY_PATH = process.env.QORC_SERVER_TELEMETRY_PATH || '/app/logs/server-telemetry.json';

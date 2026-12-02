@@ -8,7 +8,7 @@
   font-style: normal;
   font-weight: 400 700;
   font-display: swap;
-  src: url('./assets/fonts/google-sans-variable.ttf') format('truetype');
+  src: url('./assets/fonts/google-sans-variable.woff2') format('woff2');
 }
 
 @font-face {
@@ -16,7 +16,7 @@
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url('/fonts/roboto/Roboto-Regular.ttf') format('truetype');
+  src: url('/fonts/roboto/Roboto-Regular.woff2') format('woff2');
 }
 
 @theme {
@@ -2013,6 +2013,17 @@ html.light .qorc-conversation-empty-lines span,
 .qorc-conversation-items {
   display: grid;
   gap: 6px;
+}
+
+.qorc-conversation-items > :is(.qorc-conversation-item, .qorc-conversation-list-swipe),
+.qorc-call-log-list > :is(.qorc-call-log-row, .qorc-call-log-swipe) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 68px;
+}
+
+.qorc-conversation-list.is-mobile .qorc-conversation-items > :is(.qorc-conversation-item, .qorc-conversation-list-swipe),
+.qorc-app-shell.is-mobile .qorc-call-log-list > :is(.qorc-call-log-row, .qorc-call-log-swipe) {
+  contain-intrinsic-block-size: auto 88px;
 }
 
 .qorc-conversation-section-label {

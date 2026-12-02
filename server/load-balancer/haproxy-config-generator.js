@@ -311,23 +311,11 @@ backend websocket_backend
     http-request set-header X-Forwarded-Proto https if { ssl_fc }
     http-request set-header X-Forwarded-For %[src]
     
-    # Health check for WebSocket
-    option httpchk GET /api/health
-    http-check expect status 200
-    
     # Automatically reconnect to healthy server if current fails
     option redispatch
     
     # Backend servers
 ${this.generateBackendServers('websocket')}
-
-#---------------------------------------------------------------------
-# Cache for static content
-#---------------------------------------------------------------------
-cache quantum_cache
-    total-max-size 256
-    max-object-size 10000
-    max-age 300
 `;
     const httpBindPattern = /frontend\s+http-in\b|bind\s+\*:\s*80\b|bind\s+\*:\s*8080\b/i;
     if (httpBindPattern.test(config)) {
@@ -342,7 +330,10 @@ cache quantum_cache
       return `\t# No backend servers available - HAProxy will return 503 Service Unavailable`;
     }
     return this.backends.map(backend => {
-      const checkParams = `check inter 2s fall 3 rise 2 resolvers qorc_backends resolve-prefer ipv4 init-addr none`;
+      const health = type === 'websocket'
+        ? `track http_backend/${backend.name}`
+        : 'check inter 2s fall 3 rise 2';
+      const checkParams = `${health} resolvers qorc_backends resolve-prefer ipv4 init-addr none`;
       const sslParams = `ssl verify required ca-file ${this.backendCaFile}`;
       const alpnParam = type === 'websocket' ? 'alpn http/1.1' : 'alpn h2,http/1.1';
       const cookieParam = type === 'websocket' ? '' : 'cookie SERVERID ';

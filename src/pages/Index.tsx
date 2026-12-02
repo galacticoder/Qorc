@@ -5,8 +5,7 @@ import { useDesktopZoom } from '../hooks/useDesktopZoom';
 import { Login } from "../components/chat/Login";
 import { PeerIdentityVerificationAlert } from "../components/chat/PeerIdentityVerificationAlert";
 import { User } from "../components/chat/messaging/UserList";
-import { ConversationList, type ConversationDialogMode } from "../components/chat/messaging/ConversationList";
-import { ChatInterface } from "../components/chat/messaging/ChatInterface";
+import type { ConversationDialogMode } from "../components/chat/messaging/ConversationList";
 import { EmptyChatView } from "../components/chat/messaging/EmptyChatView";
 import { Layout } from "../components/ui/Layout";
 import { Message } from "../components/chat/messaging/types";
@@ -56,7 +55,7 @@ import { useLocalMessageHandlers } from "../hooks/message-handling/useLocalMessa
 import { useEventHandlers } from "../hooks/useEventHandlers";
 import { Toaster, toast } from 'sonner';
 import { FullscreenSpinner } from "../components/ui/FullscreenSpinner";
-import { CallLogsSkeleton, SettingsSkeleton } from "../components/ui/ViewSkeletons";
+import { CallLogsSkeleton, ConversationSkeleton, SettingsSkeleton } from "../components/ui/ViewSkeletons";
 import { Button } from "../components/ui/button";
 import { ComposeIcon } from "../components/chat/assets/icons";
 import { useCalling } from "../hooks/calling/useCalling";
@@ -67,7 +66,7 @@ import { useTokenValidation } from "../hooks/app/useTokenValidation";
 import { useEncryptionProvider } from "../hooks/app/useEncryptionProvider";
 import { useOfflineMessages } from "../hooks/app/useOfflineMessages";
 import { useConnectionSetup } from "../hooks/app/useConnectionSetup";
-import { usePrefetchedComponent } from "../hooks/app/usePrefetchedComponent";
+import { useOnDemandComponent } from "../hooks/app/useOnDemandComponent";
 import { useStartupConnection } from "../hooks/app/useStartupConnection";
 import { startupConnection } from "../lib/transport/startup-connection";
 import { useBackgroundResume } from "../hooks/app/useBackgroundResume";
@@ -86,6 +85,8 @@ import { SectionPager, type AppSection } from '../components/ui/SectionPager';
 const loadCallModal = () => import("../components/chat/calls/CallModal").then((module) => module.default);
 const loadAppSettings = () => import("../components/settings/AppSettings").then((module) => module.AppSettings);
 const loadCallLogs = () => import("../components/chat/calls/CallLogs").then((module) => module.CallLogs);
+const loadConversationList = () => import("../components/chat/messaging/ConversationList").then((module) => module.ConversationList);
+const loadChatInterface = () => import("../components/chat/messaging/ChatInterface").then((module) => module.ChatInterface);
 
 const ChatApp: React.FC = () => {
   const { allowEvent } = useRateLimiter(LOCAL_EVENT_RATE_LIMIT_WINDOW_MS, LOCAL_EVENT_RATE_LIMIT_MAX_EVENTS);
@@ -842,9 +843,11 @@ const ChatApp: React.FC = () => {
     && Authentication.accountAuthenticated
     && Authentication.vaultReady
     && Database.dbInitialized;
-  const CallLogsPanel = usePrefetchedComponent(loadCallLogs, mainAppReady);
-  const AppSettingsPanel = usePrefetchedComponent(loadAppSettings, mainAppReady);
-  const CallModalPanel = usePrefetchedComponent(loadCallModal, mainAppReady);
+  const CallLogsPanel = useOnDemandComponent(loadCallLogs, mainAppReady && sidebarActiveTab === 'calls');
+  const AppSettingsPanel = useOnDemandComponent(loadAppSettings, mainAppReady && sidebarActiveTab === 'settings');
+  const CallModalPanel = useOnDemandComponent(loadCallModal, mainAppReady && Boolean(currentCall || foregroundIncomingCall));
+  const ConversationListPanel = useOnDemandComponent(loadConversationList, mainAppReady);
+  const ChatInterfacePanel = useOnDemandComponent(loadChatInterface, mainAppReady && Boolean(selectedConversation));
 
   // Connection setup
   useConnectionSetup({
@@ -1048,7 +1051,7 @@ const ChatApp: React.FC = () => {
                   </div>
                 </div>
                 <div className="flex-1 overflow-hidden">
-                  <ConversationList
+                  {ConversationListPanel && <ConversationListPanel
                     currentUsername={Authentication.loginUsernameRef.current || ''}
                     conversations={conversations}
                     selectedConversation={selectedConversation || undefined}
@@ -1065,14 +1068,14 @@ const ChatApp: React.FC = () => {
                     onToggleBlock={handleToggleBlock}
                     conversationDialogMode={conversationDialogMode}
                     onBlockConversation={handleBlockConversationFromSettings}
-                  />
+                  />}
                 </div>
               </>}
             >
 
                 {selectedConversation ? (
-                  <EmojiPickerProvider>
-                    <ChatInterface
+                  ChatInterfacePanel ? <EmojiPickerProvider>
+                    <ChatInterfacePanel
                       onBack={mobile ? handleBackToConversations : undefined}
                       messages={conversationMessages}
                       setMessages={setMessages}
@@ -1093,7 +1096,10 @@ const ChatApp: React.FC = () => {
                       selectedConversation={selectedConversation}
                       saveMessageToLocalDB={saveMessageWithContext}
                     />
-                  </EmojiPickerProvider>
+                  </EmojiPickerProvider> : <ConversationSkeleton
+                    username={selectedConversation}
+                    onBack={mobile ? handleBackToConversations : undefined}
+                  />
                 ) : (
                   <EmptyChatView onCreateChat={() => openConversationDialog('manage')} />
                 )}

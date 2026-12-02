@@ -14,7 +14,7 @@ export const sanitizeDbUsername = (value: unknown): string | null => {
 };
 
 // Validate file data
-export const validateFileData = (data: ArrayBuffer | Blob, fileId: string): void => {
+export const validateFileData = (data: ArrayBuffer | Blob | Uint8Array, fileId: string, fileType?: string): void => {
   const size = data instanceof Blob ? data.size : data.byteLength;
 
   if (size > MAX_FILE_SIZE) {
@@ -29,10 +29,11 @@ export const validateFileData = (data: ArrayBuffer | Blob, fileId: string): void
     throw new Error('Invalid file ID');
   }
 
-  if (data instanceof Blob && data.type) {
-    const mimeType = data.type.toLowerCase();
+  const type = data instanceof Blob ? data.type : fileType;
+  if (type) {
+    const mimeType = type.toLowerCase();
     if (SECURE_DB_BLOCKED_MIME_TYPES.some(blocked => mimeType.includes(blocked))) {
-      throw new Error(`Blocked file type: ${data.type}`);
+      throw new Error(`Blocked file type: ${type}`);
     }
   }
 }

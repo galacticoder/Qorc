@@ -77,9 +77,15 @@ export function useMessageSender(
   const inFlightOperationsRef = useRef<Map<string, { done: Promise<void>; resolve: () => void }>>(new Map());
   const deliveredOperationsRef = useRef<Map<string, number>>(new Map());
   const retryPersistenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryExpiryTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const retryRehydrateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryRehydrateOwnerRef = useRef<object | null>(null);
   const retryRestorePromiseRef = useRef<Promise<void> | null>(null);
+  const stopRetryExpiryChecks = useCallback(() => {
+    if (retryExpiryTimerRef.current === null) return;
+    clearInterval(retryExpiryTimerRef.current);
+    retryExpiryTimerRef.current = null;
+  }, []);
   useEffect(() => {
     const account = isLoggedIn
       ? canonicalAuthUsernameOrNull(currentUsername || loginUsernameRef.current)
@@ -95,6 +101,7 @@ export function useMessageSender(
     drainingPeersRef.current.clear();
     deletingPeersRef.current.clear();
     deliveredOperationsRef.current.clear();
+    stopRetryExpiryChecks();
     if (retryPersistenceTimerRef.current) clearTimeout(retryPersistenceTimerRef.current);
     retryPersistenceTimerRef.current = null;
     if (retryRehydrateTimerRef.current) clearTimeout(retryRehydrateTimerRef.current);
@@ -104,7 +111,7 @@ export function useMessageSender(
     for (const operation of inFlightOperationsRef.current.values()) operation.resolve();
     inFlightOperationsRef.current.clear();
     retryRehydratedRef.current = false;
-  }, [isLoggedIn, currentUsername, loginUsernameRef]);
+  }, [isLoggedIn, currentUsername, loginUsernameRef, stopRetryExpiryChecks]);
 
   const scheduleRetryPersistence = useCallback((account: string, generation: number): void => {
     const isCurrent = () => (
@@ -124,25 +131,43 @@ export function useMessageSender(
     schedule();
   }, [loginUsernameRef, secureDBRef]);
 
-  useEffect(() => {
+  const startRetryExpiryChecks = useCallback(() => {
+    const account = activeAccountRef.current;
+    if (!account || retryExpiryTimerRef.current !== null) return;
+    const generation = accountGenerationRef.current;
+    const isCurrent = () => (
+      retryExpiryTimerRef.current === interval &&
+      generation === accountGenerationRef.current &&
+      activeAccountRef.current === account &&
+      canonicalAuthUsernameOrNull(loginUsernameRef.current) === account
+    );
     const interval = setInterval(() => {
-      const account = canonicalAuthUsernameOrNull(currentUsername || loginUsernameRef.current);
-      const generation = accountGenerationRef.current;
-      const isCurrent = () => (
-        !!account &&
-        generation === accountGenerationRef.current &&
-        activeAccountRef.current === account &&
-        canonicalAuthUsernameOrNull(loginUsernameRef.current) === account
-      );
-      if (!isCurrent()) return;
-      if (!hasExpiredRetries(pendingRetryMessagesRef.current)) return;
-      void persistRetryQueue(secureDBRef, pendingRetryMessagesRef.current, isCurrent)
-        .catch(() => {
-          if (isCurrent()) scheduleRetryPersistence(account!, generation);
-        });
+      if (!isCurrent()) {
+        if (retryExpiryTimerRef.current === interval) stopRetryExpiryChecks();
+        return;
+      }
+      const map = pendingRetryMessagesRef.current;
+      if (hasExpiredRetries(map)) {
+        void persistRetryQueue(secureDBRef, map, isCurrent)
+          .catch(() => { if (isCurrent()) scheduleRetryPersistence(account, generation); });
+      } else if (map.size === 0) {
+        stopRetryExpiryChecks();
+      }
     }, USE_MESSAGE_SENDER_INTERVAL_MS);
-    return () => clearInterval(interval);
-  }, [currentUsername, loginUsernameRef, scheduleRetryPersistence, secureDBRef]);
+    retryExpiryTimerRef.current = interval;
+  }, [loginUsernameRef, scheduleRetryPersistence, secureDBRef, stopRetryExpiryChecks]);
+
+  useEffect(() => {
+    if (pendingRetryMessagesRef.current.size > 0 || hasExpiredRetries(pendingRetryMessagesRef.current)) {
+      startRetryExpiryChecks();
+    }
+    return stopRetryExpiryChecks;
+  }, [startRetryExpiryChecks, stopRetryExpiryChecks]);
+
+  const enqueuePendingRetry = useCallback((peer: string, entry: PendingRetryMessage): boolean => {
+    startRetryExpiryChecks();
+    return enqueueRetry(pendingRetryMessagesRef.current, peer, entry);
+  }, [startRetryExpiryChecks]);
 
   const clearPendingRetriesForPeer = useCallback(async (
     peer: string,
@@ -368,7 +393,7 @@ export function useMessageSender(
           retryCount: prior?.retryCount || 0,
           queuedAt: prior?.queuedAt || Date.now(),
         };
-        if (enqueueRetry(pendingRetryMessagesRef.current, recipientUsername, retryEntry)) {
+        if (enqueuePendingRetry(recipientUsername, retryEntry)) {
           pinRetryEntry(retryEntry);
         }
         writeAheadStarted = true;
@@ -541,7 +566,7 @@ export function useMessageSender(
           retryCount,
           queuedAt: prior?.queuedAt || Date.now(),
         };
-        if (enqueueRetry(pendingRetryMessagesRef.current, recipientUsername, retryEntry)) {
+        if (enqueuePendingRetry(recipientUsername, retryEntry)) {
           pinRetryEntry(retryEntry);
         }
         try {
@@ -592,7 +617,7 @@ export function useMessageSender(
     },
     [
       isLoggedIn, loginUsernameRef, onNewMessage, users, findUser, currentUsername,
-      secureDBRef, scheduleRetryPersistence, clearPendingRetriesForPeer
+      secureDBRef, scheduleRetryPersistence, clearPendingRetriesForPeer, enqueuePendingRetry
     ],
   );
 
@@ -715,7 +740,7 @@ export function useMessageSender(
             const alreadyQueued = pendingRetryMessagesRef.current.get(peer)
               ?.some((candidate) => candidate.retryId === key);
             if (alreadyQueued) continue;
-            if (enqueueRetry(pendingRetryMessagesRef.current, peer, entry)) pinRetryEntry(entry);
+            if (enqueuePendingRetry(peer, entry)) pinRetryEntry(entry);
           }
         }
         if (removedBlockedEntries) {
@@ -755,7 +780,7 @@ export function useMessageSender(
       if (retryRehydrateTimerRef.current) clearTimeout(retryRehydrateTimerRef.current);
       retryRehydrateTimerRef.current = null;
     };
-  }, [isLoggedIn, secureDBRef, prefetchSessionForPeer]);
+  }, [isLoggedIn, secureDBRef, prefetchSessionForPeer, enqueuePendingRetry]);
 
   useEffect(() => {
     return blockingSystem.registerBlockCleanupHandler(async (peer) => {
@@ -874,6 +899,7 @@ export function useMessageSender(
       activeAccountRef,
       accountGenerationRef,
       deletingPeersRef,
+      enqueuePendingRetry,
     );
 
     window.addEventListener(EventType.LIBSIGNAL_SESSION_READY, handleSessionReady as EventListener);
@@ -882,7 +908,7 @@ export function useMessageSender(
       window.removeEventListener(EventType.LIBSIGNAL_SESSION_READY, handleSessionReady as EventListener);
       window.removeEventListener(EventType.SESSION_RESET_RECEIVED, handleSessionReset as EventListener);
     };
-  }, [handleSendMessage, secureDBRef]);
+  }, [handleSendMessage, secureDBRef, enqueuePendingRetry]);
 
   return { handleSendMessage, prefetchSessionForPeer, deleteConversationWithSendCleanup };
 }

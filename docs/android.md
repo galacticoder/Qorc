@@ -16,6 +16,8 @@ node scripts/start-client.cjs --android --bundle-only --all-architectures
 ```
 
 Release APKs are written to `src-tauri/target/release/bundle/android/`.
+The universal APK supports ARM64 and x86_64.Use the universal APK when you need one file that works on
+either architecture.
 The build prepares the frontend, synchronizes Android branding, verifies native
 Tor/PIR pins, configures 16 KB native alignment, and checks the package, ABI and
 signature of each resulting APK.

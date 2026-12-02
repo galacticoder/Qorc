@@ -1,6 +1,7 @@
 import Redis from 'ioredis';
 import { createPool } from 'generic-pool';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { envInt } from '../utils/env.js';
 import { readSecureTlsFile } from '../utils/secure-file.js';
 import { recordStorageOperation } from '../telemetry/server-telemetry.js';
@@ -131,6 +132,7 @@ function attachRedisClientLifecycle(client, label) {
     if (!client[REDIS_CLIENT_INSTRUMENTED] && typeof client.sendCommand === 'function') {
         client[REDIS_CLIENT_INSTRUMENTED] = true;
         const originalSendCommand = client.sendCommand;
+        const observed = new WeakSet();
         client.sendCommand = function instrumentedSendCommand(...arguments_) {
             const started = performance.now();
             let result;
@@ -144,16 +146,21 @@ function attachRedisClientLifecycle(client, label) {
                 recordStorageOperation('redis', performance.now() - started, false);
                 return result;
             }
-            return result.then(
-                (value) => {
+            if (observed.has(result)) return result;
+            observed.add(result);
+            
+            void result.then(
+                () => {
                     recordStorageOperation('redis', performance.now() - started, false);
-                    return value;
                 },
                 (error) => {
+                    if (error?.message === 'Command timed out') {
+                        client[REDIS_CLIENT_HEALTHY] = false;
+                    }
                     recordStorageOperation('redis', performance.now() - started, true);
-                    throw error;
                 }
-            );
+            ).catch(error => logRedisError('Redis telemetry failed', error));
+            return result;
         };
     }
     client[REDIS_CLIENT_HEALTHY] = true;
@@ -169,6 +176,8 @@ function attachRedisClientLifecycle(client, label) {
     });
     client.on('close', () => {
         client[REDIS_CLIENT_HEALTHY] = false;
+        clearTimeout(client.socketTimeoutTimer);
+        client.socketTimeoutTimer = undefined;
         if (!client[REDIS_CLIENT_INTENTIONAL_CLOSE]) {
             console.warn(`${label} connection closed; reconnecting`);
         }
@@ -244,6 +253,7 @@ const factory = {
             });
         } catch (error) {
             disconnectRedisClient(client);
+            await delay(1000);
             throw error;
         }
 
@@ -273,11 +283,14 @@ const factory = {
 
 const redisPool = createPool(factory, {
     ...POOL_CONFIG,
+    autostart: false,
     testOnBorrow: true
 });
 
 export async function withRedisClient(operation) {
     try {
+        redisConnectionPassword();
+        getTlsOptions();
         const client = await redisPool.acquire();
         try {
             return await operation(client);
@@ -353,11 +366,14 @@ export async function createSubscriber() {
 
 export async function closeSubscriber(subscriber) {
     if (subscriber) {
+        const graceful = isRedisClientReusable(subscriber);
         subscriber[REDIS_CLIENT_INTENTIONAL_CLOSE] = true;
         subscriber[REDIS_CLIENT_HEALTHY] = false;
         try {
-            if (subscriber.status !== 'end' && subscriber.status !== 'close') {
+            if (graceful) {
                 await subscriber.quit();
+            } else {
+                subscriber.disconnect(false);
             }
         } catch (error) {
             console.error('Error closing subscriber', error);

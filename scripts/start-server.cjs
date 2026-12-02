@@ -713,7 +713,8 @@ async function main() {
     process.on('SIGINT', onSigint);
     process.on('SIGTERM', onSigterm);
 
-    child.on('exit', (code, signal) => {
+    child.on('error', error => logErr('Server process error:', error.message));
+    child.on('close', (code, signal) => {
       process.removeListener('SIGINT', onSigint);
       process.removeListener('SIGTERM', onSigterm);
 
@@ -723,7 +724,8 @@ async function main() {
       if (typeof code === 'number') {
         process.exit(code);
       }
-      process.exit(0);
+      logErr(signal ? `Server terminated by ${signal}` : 'Server exited without a status');
+      process.exit(1);
     });
 
     return;
@@ -754,6 +756,7 @@ async function main() {
 
   childServer.stdout.on('data', (chunk) => stdoutLines.push(chunk));
   childServer.stderr.on('data', (chunk) => stderrLines.push(chunk));
+  childServer.on('error', error => logErr('Server process error:', error.message));
 
   childServer.on('close', async (code, signal) => {
     stdoutLines.flush();

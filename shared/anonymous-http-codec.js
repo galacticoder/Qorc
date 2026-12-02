@@ -11,7 +11,13 @@ import {
 import { ANONYMOUS_DISCOVERY_RESPONSE_BYTES } from './anonymous-transfer-policy.js';
 import { DISCOVERY_BLOB_WIRE_BYTES, DISCOVERY_BUCKET_TARGET_SIZE } from './discovery-constants.js';
 import { SPOOL_TAG_PROTOCOL, SPOOL_PIR_LAYOUT } from './protocol-keys.js';
-import { POST_QUANTUM_AEAD_CIPHERTEXT_OVERHEAD_BYTES } from './crypto-sizes.js';
+import { POST_QUANTUM_AEAD_CIPHERTEXT_OVERHEAD_BYTES, WIDE_HASH_OUTPUT_BYTES } from './crypto-sizes.js';
+import { bytesToHex, hexToBytes } from './bytes.js';
+import {
+  KEY_TRANSPARENCY_DELTA_MAX_RECORDS,
+  KEY_TRANSPARENCY_SYNC_RESPONSE_BYTES,
+  isKeyTransparencyRecord
+} from './key-transparency-protocol.js';
 import { SPOOL_INDEX_MAX_ENTRIES, SPOOL_INDEX_UPDATE_MAX_BYTES, validateSpoolIndexUpdate } from './spool-index-updates.js';
 import { SPOOL_DETECTION_PROBE_BYTES, SPOOL_TAG_HEX_CHARS, SPOOL_DETECTION_PROBE_HEX_CHARS } from './spool-tag-protocol.js';
 
@@ -20,15 +26,22 @@ const decoder = new TextDecoder('utf-8', { fatal: true });
 const MAGIC = [81, 65, 66, 50];
 const HEADER_BYTES = 16;
 const MAX_PIR_COMPONENT_BYTES = 2 * 1024 * 1024;
+const TRANSPARENCY_RECORD_BYTES = 12 + 2 * WIDE_HASH_OUTPUT_BYTES;
 const profiles = Object.freeze({
   'response:spool/tag-index-base': { id: 7, count: 2, maxBlobBytes: SPOOL_INDEX_MAX_ENTRIES * SPOOL_DETECTION_PROBE_BYTES, metaMax: 4096, bytes: ANONYMOUS_HTTP_RESPONSE_TAG_INDEX_BYTES, encoding: 'hex', allowEmpty: true },
-  'response:spool/tag-index-update': { id: 8, count: 3, maxBlobBytes: SPOOL_INDEX_UPDATE_MAX_BYTES, metaMax: 4096, bytes: ANONYMOUS_HTTP_RESPONSE_TAG_UPDATE_BYTES, encoding: 'hex', allowEmpty: true },
+  'response:spool/tag-index-update': { id: 10, count: 3, maxBlobBytes: SPOOL_INDEX_UPDATE_MAX_BYTES, metaMax: 4096, bytes: ANONYMOUS_HTTP_RESPONSE_TAG_UPDATE_BYTES, encoding: 'hex', allowEmpty: true },
   'request:avatar/blob/put': { id: 1, count: 1, blobBytes: 262244, metaMax: 4096, bytes: ANONYMOUS_HTTP_REQUEST_LARGE_BYTES },
   'request:spool/pir': { id: 2, count: 2, metaMax: 4096, bytes: ANONYMOUS_HTTP_REQUEST_PIR_BYTES },
   'response:discovery/bucket': { id: 3, count: DISCOVERY_BUCKET_TARGET_SIZE, blobBytes: DISCOVERY_BLOB_WIRE_BYTES, metaMax: 4096, bytes: ANONYMOUS_DISCOVERY_RESPONSE_BYTES },
   'response:avatar/blob/get': { id: 4, count: 10, blobBytes: 262244, metaMax: 4096, bytes: ANONYMOUS_HTTP_RESPONSE_AVATAR_BYTES },
   'response:spool/tag-index': { id: 6, count: 2, maxBlobBytes: SPOOL_INDEX_MAX_ENTRIES * SPOOL_DETECTION_PROBE_BYTES, metaMax: 4096, bytes: ANONYMOUS_HTTP_RESPONSE_TAG_INDEX_BYTES, encoding: 'hex', allowEmpty: true },
   'response:spool/pir': { id: 5, count: 1, maxBlobBytes: 760 * 1024, metaMax: 4096, bytes: ANONYMOUS_HTTP_RESPONSE_PIR_BYTES },
+  'response:key-transparency/sync': {
+    id: 9, count: 1,
+    maxBlobBytes: KEY_TRANSPARENCY_DELTA_MAX_RECORDS * TRANSPARENCY_RECORD_BYTES,
+    metaMax: 10_001, bytes: KEY_TRANSPARENCY_SYNC_RESPONSE_BYTES,
+    encoding: 'transparency-records', allowEmpty: true
+  },
 });
 
 function fail() { throw new Error('Invalid anonymous binary body'); }
@@ -92,6 +105,55 @@ function unhex(value, profile) {
   for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
   return out;
 }
+function packTransparencyRecords(records) {
+  if (!Array.isArray(records) || records.length > KEY_TRANSPARENCY_DELTA_MAX_RECORDS) fail();
+  const bytes = new Uint8Array(records.length * TRANSPARENCY_RECORD_BYTES);
+  const view = new DataView(bytes.buffer);
+  try {
+    for (const [index, record] of records.entries()) {
+      if (!isKeyTransparencyRecord(record)) fail();
+      const offset = index * TRANSPARENCY_RECORD_BYTES;
+      view.setBigUint64(offset, BigInt(record.epoch));
+      view.setUint32(offset + 8, record.version);
+      bytes.set(hexToBytes(record.epochLabel), offset + 12);
+      bytes.set(hexToBytes(record.recordHash), offset + 12 + WIDE_HASH_OUTPUT_BYTES);
+    }
+    return bytes;
+  } catch (error) {
+    bytes.fill(0);
+    throw error;
+  }
+}
+function unpackTransparencyRecords(bytes) {
+  if (bytes.length % TRANSPARENCY_RECORD_BYTES !== 0) fail();
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const records = [];
+  for (let offset = 0; offset < bytes.length; offset += TRANSPARENCY_RECORD_BYTES) {
+    const epoch = view.getBigUint64(offset);
+    if (epoch > BigInt(Number.MAX_SAFE_INTEGER)) fail();
+    const labelAt = offset + 12;
+    const hashAt = labelAt + WIDE_HASH_OUTPUT_BYTES;
+    const record = {
+      epoch: Number(epoch),
+      version: view.getUint32(offset + 8),
+      epochLabel: bytesToHex(bytes.subarray(labelAt, hashAt)),
+      recordHash: bytesToHex(bytes.subarray(hashAt, hashAt + WIDE_HASH_OUTPUT_BYTES))
+    };
+    if (!isKeyTransparencyRecord(record)) fail();
+    records.push(record);
+  }
+  return records;
+}
+function packBlob(value, profile) {
+  if (profile.encoding === 'hex') return unhex(value, profile);
+  if (profile.encoding === 'transparency-records') return packTransparencyRecords(value);
+  return unbase64(value, profile);
+}
+function unpackBlob(bytes, profile) {
+  if (profile.encoding === 'hex') return hex(bytes);
+  if (profile.encoding === 'transparency-records') return unpackTransparencyRecords(bytes);
+  return base64(bytes);
+}
 function validIndex(payload, placeholders = false) {
   if (!exact(payload, ['ok', 'protocol', 'pirLayout', 'epoch', 'count', 'tags', 'probes']) ||
       payload.ok !== true || payload.protocol !== SPOOL_TAG_PROTOCOL || payload.pirLayout !== SPOOL_PIR_LAYOUT ||
@@ -143,6 +205,10 @@ function transform(direction, operation, wrapper, replace) {
     payload.order = replace(payload.order);
     payload.tags = replace(payload.tags);
     payload.probes = replace(payload.probes);
+  } else if (operation === 'key-transparency/sync') {
+    if (!exact(payload, ['ok', 'result']) ||
+        !exact(payload.result, ['protocol', 'currentEpoch', 'fromEpoch', 'toEpoch', 'firstLogIndex', 'records', 'head'])) fail();
+    payload.result = { ...payload.result, records: replace(payload.result.records) };
   } else {
     if (!exact(payload, ['ok', 'response'])) fail();
     payload.response = replace(payload.response);
@@ -155,7 +221,10 @@ function encode(direction, operation, wrapper) {
   const blobs = [];
   let metadata;
   try {
-    metadata = jsonBytes(transform(direction, operation, wrapper, value => { blobs.push(profile.encoding === 'hex' ? unhex(value, profile) : unbase64(value, profile)); return null; }));
+    metadata = jsonBytes(transform(direction, operation, wrapper, value => {
+      blobs.push(packBlob(value, profile));
+      return null;
+    }));
     const error = direction === 'response' && wrapper.payload.ok === false;
     if (blobs.length !== (error ? 0 : profile.count) || metadata.length > profile.metaMax) fail();
     const size = HEADER_BYTES + metadata.length + blobs.reduce((n, blob) => n + 4 + blob.length, 0);
@@ -198,7 +267,8 @@ function decode(direction, operation, bytes) {
     const size = view.getUint32(at); at += 4;
     if ((!size && !profile.allowEmpty) || size > (profile.blobBytes ?? profile.maxBlobBytes ?? MAX_PIR_COMPONENT_BYTES) || (profile.blobBytes && size !== profile.blobBytes) || size > bytes.length - at) fail();
     const raw = bytes.subarray(at, at + size);
-    const value = profile.encoding === 'hex' ? hex(raw) : base64(raw); at += size; return value;
+    at += size;
+    return unpackBlob(raw, profile);
   });
   if (i !== count || at !== bytes.length) fail();
   if ((operation === 'spool/tag-index' || operation === 'spool/tag-index-base') && result.payload.ok === true) validIndex(result.payload);

@@ -24,6 +24,20 @@ static MESSAGE_LINK_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     .expect("valid message link regex")
 });
 
+static MESSAGE_FONT_CATALOG: LazyLock<(String, cosmic_text::fontdb::Database)> = LazyLock::new(|| {
+    let mut system = cosmic_text::FontSystem::new();
+    system.db_mut().load_font_data(
+        include_bytes!("../fonts/Roboto-Regular.ttf").to_vec(),
+    );
+    #[cfg(target_os = "android")]
+    {
+        system.db_mut().load_fonts_dir("/system/fonts");
+        system.db_mut().load_fonts_dir("/product/fonts");
+    }
+    system.db_mut().set_sans_serif_family("Roboto");
+    (system.locale().to_owned(), system.db().clone())
+});
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundContentBinding {
     pub recipient: String,
@@ -229,16 +243,9 @@ pub fn render_private_message(
     }
     let (red, green, blue) = parse_rgb(color)?;
     let line_height = (font_size * 1.4).ceil();
-    let mut font_system = FontSystem::new();
-    font_system.db_mut().load_font_data(
-        include_bytes!("../../public/fonts/roboto/Roboto-Regular.ttf").to_vec(),
-    );
-    #[cfg(target_os = "android")]
-    {
-        font_system.db_mut().load_fonts_dir("/system/fonts");
-        font_system.db_mut().load_fonts_dir("/product/fonts");
-    }
-    font_system.db_mut().set_sans_serif_family("Roboto");
+    let (locale, catalog) = &*MESSAGE_FONT_CATALOG;
+    
+    let mut font_system = FontSystem::new_with_locale_and_db(locale.clone(), catalog.clone());
     let text_attrs = Attrs::new().family(Family::Name("Roboto"));
     let mut swash_cache = SwashCache::new();
     let measure_single_line = |value: &str, font_system: &mut FontSystem| {

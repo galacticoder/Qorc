@@ -1,6 +1,6 @@
 import { CryptoUtils } from '../crypto/unified-crypto.js';
 import { deriveQuantumAeadKey } from '../crypto/aead-key-derivation.js';
-import { withRedisClient } from '../session/redis-client.js';
+import { closeSubscriber, createSubscriber, withRedisClient } from '../session/redis-client.js';
 import path from 'path';
 import { UTF8_ENCODER } from '../utils/encoding.js';
 import { PROTOCOL_KEYS } from '../config/protocol-keys.js';
@@ -239,46 +239,32 @@ export class LBCommandListener {
 
     // Setup Redis command listener
     async setup() {
+        let subscriber;
         try {
-            await this.initEncryption();
-            await withRedisClient(async (client) => {
-                this.commandSubscriber = client.duplicate();
+            if (!this.commandKeypair) await this.initEncryption();
+            subscriber = await createSubscriber();
+            const generation = this.commandGeneration;
 
-                if (this.commandSubscriber.status !== 'ready' && this.commandSubscriber.status !== 'connecting') {
-                    await this.commandSubscriber.connect();
-                }
+            subscriber.on('message', async (channel, encryptedMessage) => {
+                if (channel !== REDIS_KEYS.LB_ENCRYPTED_COMMAND_CHANNEL) return;
 
-                if (this.commandSubscriber.status === 'connecting') {
-                    await new Promise((resolve, reject) => {
-                        const timeout = setTimeout(() => reject(new Error('Redis subscriber connection timeout')), 5000);
-                        this.commandSubscriber.once('ready', () => { clearTimeout(timeout); resolve(); });
-                        this.commandSubscriber.once('error', (err) => { clearTimeout(timeout); reject(err); });
-                    });
-                }
-
-                await this.commandSubscriber.subscribe(REDIS_KEYS.LB_ENCRYPTED_COMMAND_CHANNEL);
-                const generation = this.commandGeneration;
-
-                this.commandSubscriber.on('message', async (channel, encryptedMessage) => {
-                    if (channel !== REDIS_KEYS.LB_ENCRYPTED_COMMAND_CHANNEL) {
-                        return;
+                try {
+                    await this.acceptEncryptedCommand(encryptedMessage, generation);
+                } catch (error) {
+                    if (encryptedMessage && encryptedMessage.trim().length > 0) {
+                        console.error('[AUTO-LB] Failed to process encrypted command', error);
+                        console.error('[COMMAND] Error processing command:', error.message);
                     }
-
-                    try {
-                        await this.acceptEncryptedCommand(encryptedMessage, generation);
-                    } catch (error) {
-                        if (encryptedMessage && encryptedMessage.trim().length > 0) {
-                            console.error('[AUTO-LB] Failed to process encrypted command', error);
-                            console.error('[COMMAND] Error processing command:', error.message);
-                        }
-                    }
-                });
-
-                console.log('[AUTO-LB] PQ-encrypted command listener setup complete');
+                }
             });
+            subscriber.once('end', () => {
+                if (this.commandSubscriber === subscriber) this.commandSubscriber = null;
+            });
+            await subscriber.subscribe(REDIS_KEYS.LB_ENCRYPTED_COMMAND_CHANNEL);
+            this.commandSubscriber = subscriber;
+            console.log('[AUTO-LB] PQ-encrypted command listener setup complete');
         } catch (error) {
-            console.error('[AUTO-LB] Failed to setup command listener', error);
-            console.error('[ERROR] Failed to setup command listener:', error.message);
+            await closeSubscriber(subscriber);
             throw error;
         }
     }
@@ -286,20 +272,13 @@ export class LBCommandListener {
     // Stop and cleanup
     async stop() {
         this.commandGeneration += 1;
-        if (this.commandSubscriber) {
-            try {
-                await this.commandSubscriber.unsubscribe(REDIS_KEYS.LB_ENCRYPTED_COMMAND_CHANNEL);
-                await this.commandSubscriber.quit();
-                console.log('\t[OK] Closed command listener');
-            } catch {
-            }
-            this.commandSubscriber = null;
-        }
-
+        const subscriber = this.commandSubscriber;
+        this.commandSubscriber = null;
         this.commandQueue = [];
         this.commandQueueReservations = 0;
 
         wipeCommandKeypair(this.commandKeypair);
         this.commandKeypair = null;
+        await closeSubscriber(subscriber);
     }
 }

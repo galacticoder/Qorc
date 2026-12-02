@@ -229,7 +229,6 @@ dependencies = [
 name = "spiral-rs"
 version = "0.3.0"
 dependencies = [
- "fastrand",
  "getrandom",
  "rand",
  "rand_chacha",
@@ -343,6 +342,5 @@ dependencies = [
  "rand",
  "rand_chacha",
  "serde",
- "serde_json",
  "spiral-rs",
 ]

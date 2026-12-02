@@ -312,7 +312,8 @@ export const useSecureDB = ({ Authentication, setMessages }: UseSecureDBProps): 
       if (!isCurrent()) return;
 
       preloadedConversationMessagesRef.current = new Map(
-        warmPages.map((page) => [page.peerUsername, page.messages]),
+        warmPages.filter((page) => page.messages.length > 1)
+          .map((page) => [page.peerUsername, page.messages]),
       );
       const previewMessages = warmPages.flatMap((page) => (
         page.messages.length > 0 ? [page.messages[page.messages.length - 1]] : []

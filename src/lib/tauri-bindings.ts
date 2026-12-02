@@ -729,14 +729,25 @@ export const database = {
     getSecure: (store: string, key: string) =>
         invoke<string | null>('db_get_secure', { store, key })
             .then(value => value ? Base64.base64ToUint8Array(value) : null),
-    hasSecure: (store: string, key: string) => invoke<boolean>('db_has_secure', { store, key }),
+    getSecureFile: async (store: string, key: string): Promise<Uint8Array | null> => {
+        if (isAndroidPlatform()) return database.getSecure(store, key);
+        const value = await invoke<ArrayBuffer>('db_get_secure', { store, key, binary: true });
+        if (!(value instanceof ArrayBuffer)) throw new Error('Invalid native file response');
+        return value.byteLength === 0 ? null : new Uint8Array(value);
+    },
+    hasSecure: (store: string, key: string, authenticate = false) =>
+        invoke<boolean>('db_has_secure', { store, key, authenticate }),
+    conversationRevision: (store: string) =>
+        invoke<string>('db_get_secure', { store, key: 'revision', revisionOnly: true }),
     listSecureKeys: (store: string) => invoke<string[]>('db_list_secure_keys', { store }),
     scanSecureKeys: (prefix: string) => invoke<[string, string][]>('db_scan_secure_keys', { prefix }),
     mutateSecure: (
         writes: Array<{ store: string; key: string; value: Uint8Array }>,
         deletions: Array<{ store: string; key: string }>,
         nativeContent?: { delete?: string[]; evict?: string[] },
-    ) => invoke<boolean>('db_mutate_secure', {
+        conversationRevision?: string,
+    ) => invoke<boolean | string>('db_mutate_secure', {
+        conversationRevision,
         mutationJson: serializeJsonForNative({
             writes: writes.map(({ store, key, value }) => ({
                 store,

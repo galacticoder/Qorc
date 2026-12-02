@@ -45,6 +45,11 @@ the operator cannot construct or alter its signed contents.
 A sync request carries an epoch range and a proof of work. It contains no label,
 stored client position, or gossip witness parameter, so requests do not identify
 a contact or distinguish a first lookup from a routine re-check.
+The response carries its complete records in a lossless binary representation.
+Every sync response uses the same 576 KiB encrypted class, including empty
+pages and errors. The client restores the canonical records before verifying the
+signed head and log fold. This wire change requires a coordinated client and
+server update.
 
 Code:
 

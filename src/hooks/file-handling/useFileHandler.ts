@@ -502,10 +502,7 @@ export function useFileHandler(
               failTransfer(fileEntry, 'global-memory-exceeded', 'File transfer rejected (memory limit)');
               return;
             }
-            const ownedChunk = new Uint8Array(decryptedBytes.length);
-            ownedChunk.set(decryptedBytes);
-            fileEntry.decryptedChunks[chunkIndex] = ownedChunk;
-            decryptedBytes.fill(0);
+            fileEntry.decryptedChunks[chunkIndex] = decryptedBytes;
             fileEntry.receivedSet!.add(chunkIndex);
             fileEntry.receivedCount++;
             fileEntry.bytesReceivedApprox = (fileEntry.bytesReceivedApprox || 0) + chunkLength;

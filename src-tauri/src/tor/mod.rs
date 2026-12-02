@@ -35,6 +35,9 @@ mod embedded {
 }
 #[cfg(target_os = "android")]
 mod android;
+#[path = "../../tor-bundle-layout.rs"]
+mod bundle_layout;
+use bundle_layout::{TRANSPORT_DIR, unused_runtime_payload};
 
 const CONTROL_COOKIE_FILE: &str = "control_auth_cookie";
 pub fn is_valid_onion_service_id(id: &str) -> bool {
@@ -44,7 +47,6 @@ pub fn is_valid_onion_service_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
 }
 
-const TRANSPORT_DIR: &str = "pluggable_transports";
 const DEFAULT_TRANSPORT: &str = "lyrebird";
 const BUNDLE_MARKER_FILE: &str = ".bundle-version";
 fn invalid_tor_bundle(message: impl Into<String>) -> QorcError {
@@ -181,40 +183,14 @@ fn is_reviewed_ignored_bundle_path(path: &Path) -> QorcResult<bool> {
     let Some(root) = names.first() else {
         return Err(invalid_tor_bundle("entry path is empty"));
     };
-    if matches!(root.to_str(), Some("data" | "debug" | "docs")) {
+    if root == &OsStr::new("docs") || unused_runtime_payload(path) {
         return Ok(true);
     }
     if root != &OsStr::new("tor") {
         return Err(invalid_tor_bundle("entry has an unexpected root"));
     }
 
-    let ignored_runtime_file = names.as_slice()
-        == [OsStr::new("tor"), OsStr::new("tor-gencert.exe")]
-        || names.as_slice()
-            == [
-                OsStr::new("tor"),
-                OsStr::new(TRANSPORT_DIR),
-                OsStr::new("README.CONJURE.md"),
-            ]
-        || names.as_slice()
-            == [
-                OsStr::new("tor"),
-                OsStr::new(TRANSPORT_DIR),
-                OsStr::new("conjure-client"),
-            ]
-        || names.as_slice()
-            == [
-                OsStr::new("tor"),
-                OsStr::new(TRANSPORT_DIR),
-                OsStr::new("conjure-client.exe"),
-            ]
-        || names.as_slice()
-            == [
-                OsStr::new("tor"),
-                OsStr::new(TRANSPORT_DIR),
-                OsStr::new("pt_config.json"),
-            ];
-    Ok(ignored_runtime_file)
+    Ok(false)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1470,7 +1446,7 @@ impl TorManager {
                 "Embedded Tor bundle failed its runtime integrity check".to_string(),
             ));
         }
-        self.extract_tor_bundle_bytes(embedded::EMBEDDED_TOR_BUNDLE.to_vec(), expected_checksum)
+        self.extract_tor_bundle_bytes(embedded::EMBEDDED_TOR_BUNDLE, expected_checksum)
             .await?;
         self.validate_managed_executables()?;
         if !self.has_current_bundle(expected_checksum) {
@@ -1483,14 +1459,13 @@ impl TorManager {
 
     async fn extract_tor_bundle_bytes(
         &self,
-        archive_bytes: Vec<u8>,
+        archive_bytes: &'static [u8],
         checksum: &str,
     ) -> QorcResult<()> {
         let tor_dir = self.tor_dir.clone();
         let tor_executable = self.executable_name("tor");
         let transport_executable = self.executable_name(DEFAULT_TRANSPORT);
         let marker_contents = self.bundle_marker_contents(checksum);
-        let expected_checksum = checksum.to_string();
 
         tokio::task::spawn_blocking(move || {
             for entry in std::fs::read_dir(&tor_dir).map_err(|error| {
@@ -1528,7 +1503,7 @@ impl TorManager {
                         "Embedded Tor archive exceeds its size limit".to_string(),
                     ));
                 }
-                if hex::encode(Sha256::digest(&archive_bytes)) != expected_checksum {
+                if Sha256::digest(archive_bytes).as_slice() != embedded::EMBEDDED_TOR_BUNDLE_SHA256 {
                     return Err(QorcError::Verification(
                         "Embedded Tor archive failed authentication before extraction".to_string(),
                     ));

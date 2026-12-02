@@ -244,6 +244,12 @@ without a connected authenticated session, logout and explicit close revoke them
 
 ## Clustering and load balancing
 
+New cluster registrations keep a SHA-256 reference to the public keys in the
+server record. The full keys remain in the existing cluster key registry.
+Updated readers also accept previously stored full records. Stop older cluster
+managers before starting the updated servers and load balancers. Older
+managers treat compact registrations as invalid and can remove them.
+
 | Name | Default / range | Owner | Purpose |
 | ---- | --------------- | ----- | ------- |
 | `SERVER_ID` | Required | server and cluster modules | Logical node identifier. It identifies a server process, never a user. |
@@ -270,9 +276,11 @@ listener and no direct-IP health substitute.
 
 Probes run at most once per minute with a 130-second deadline and cannot overlap.
 A failed probe withdraws readiness; a successful check expires after three
-minutes. The Redis onion address has a 45-second renewable lease so a crashed
-monitor cannot leave stale readiness indefinitely. Fifteen minutes of continuous
-unreachability restarts Tor while preserving the onion identity and guard state.
+minutes. The load balancer checks backend membership every five seconds and
+renews the 45-second Redis onion-address lease every 15 seconds while ready.
+Changes in readiness update the lease on the next monitor pass. Fifteen minutes
+of continuous unreachability restarts Tor while preserving the onion identity
+and guard state.
 `[TOR-HEALTH]` entries identify SOCKS, onion-connect, TLS, and backend-response
 timings, status, and error codes without recording credentials or application
 traffic. A successful probe verifies one Tor path, not every client's path.
@@ -280,9 +288,10 @@ traffic. A successful probe verifies one Tor path, not every client's path.
 HAProxy resolves backend hostnames through the container's configured DNS
 resolvers rather than keeping their startup IP addresses indefinitely. Backend
 health checks have a ten-second response budget and require three failures
-before removing a backend. PIR snapshot reads are batched and yield between
-records so snapshot preparation does not block health, heartbeat, or WebSocket
-handling. Snapshot build logs include preparation time in the total duration.
+before removing a backend. HTTP and WebSocket routes share the same health
+probe for each backend. PIR snapshot preparation streams validated records
+from Redis into a private build file in batches and yields between records.
+Snapshot build logs include preparation time in the total duration.
 
 ## PQ TLS and installation tooling
 
@@ -346,4 +355,4 @@ accepts remote traffic only through TLS with SCRAM-SHA-256 authentication.
 | `BROADCAST_LANE_COVER_PERCENT` | `25` | Share of server cover traffic written to the first-contact lane. Without cover on that lane its entry count is a live readout of how fast new relationships form. |
 | `QORC_PIR_WORKER_PATH` | `workers/ypir/target/release/qorc-pir-worker` locally, `/app/bin/qorc-pir-worker` in Docker | Optional override. The Docker image bundles and verifies the worker at `/app/bin/qorc-pir-worker`, so this is not normally set. **The server refuses to start without a usable worker**: small spool entries are served only by PIR, so booting without it would accept messages it can never deliver. |
 | `GLOBAL_MIX_SPOOL_TTL_SECONDS` | `86400` (24h) | Spool retention. No longer tied to a paging ceiling for the tagged lane, which PIR serves directly. |
-| `GLOBAL_MIX_SPOOL_MAX_MESSAGES` | `32768` | Caps retained logical records. PIR packs each retained record into nine 16 KiB rows, pads the database to a supported matrix shape, and keeps two snapshots during rotation. Memory grows at matrix size boundaries rather than one fixed amount. |
+| `GLOBAL_MIX_SPOOL_MAX_MESSAGES` | `32768` | Caps retained logical records. PIR packs each retained record into nine 16 KiB rows and keeps two snapshots during rotation. The worker skips implicit zero rows in storage and computation while keeping the padded matrix shape in the query protocol. |

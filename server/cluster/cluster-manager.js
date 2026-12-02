@@ -4,7 +4,7 @@
 
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
-import { withRedisClient, createSubscriber } from '../session/redis-client.js';
+import { closeSubscriber, createSubscriber, withRedisClient } from '../session/redis-client.js';
 import { REDIS_KEYS } from '../config/redis-keys.js';
 import {
   CLUSTER_APPROVED_EVENT,
@@ -32,7 +32,8 @@ import {
   isValidAdvertisedHost,
   isValidAdvertisedPort,
   isValidClusterPublicKeys,
-  isValidClusterServerRecord,
+  ClusterServerRecordReader,
+  compactClusterServerRecord,
 } from './server-record.js';
 
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
@@ -99,6 +100,20 @@ function validClusterKeyRecord(value, serverId) {
   );
 }
 
+async function removeClusterRecordIfCurrent(client, serverId, record) {
+  return await client.eval(
+    `
+      if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+      for i = 1, 4 do redis.call('HDEL', KEYS[i], ARGV[1]) end
+      if redis.call('GET', KEYS[5]) == ARGV[1] then redis.call('DEL', KEYS[5]) end
+      return 1
+    `,
+    5,
+    CLUSTER_KEYS.SERVERS, CLUSTER_KEYS.HEALTH, CLUSTER_KEYS.KEYS, CLUSTER_KEYS.TOKENS, CLUSTER_KEYS.MASTER,
+    serverId, record
+  ) === 1;
+}
+
 export class ClusterManager extends EventEmitter {
   constructor({ serverId, serverKeys, isPrimary = false, autoApprove = false }) {
     super();
@@ -126,6 +141,7 @@ export class ClusterManager extends EventEmitter {
     // Cluster state
     this.clusterServers = new Map(); // serverId -> serverInfo
     this.serverHealth = new Map();   // serverId -> health data
+    this.serverRecords = new ClusterServerRecordReader();
 
     // Authentication tokens for interserver communication
     this.clusterToken = null;
@@ -301,9 +317,9 @@ export class ClusterManager extends EventEmitter {
         if (!masterClaimed) {
           throw new Error('A primary server is already registered');
         }
-        const pipeline = client.pipeline();
+        const pipeline = client.multi();
 
-        // Register server info
+        // Register server info and its referenced key record together.
         const serverInfo = {
           serverId: this.serverId,
           isPrimary: true,
@@ -314,7 +330,7 @@ export class ClusterManager extends EventEmitter {
           host: this.#getAdvertisedHost(),
           port: this.#getAdvertisedPort(),
         };
-        pipeline.hset(CLUSTER_KEYS.SERVERS, this.serverId, JSON.stringify(serverInfo));
+        pipeline.hset(CLUSTER_KEYS.SERVERS, this.serverId, JSON.stringify(compactClusterServerRecord(serverInfo)));
 
         // Register public keys
         pipeline.hset(CLUSTER_KEYS.KEYS, this.serverId, JSON.stringify({
@@ -504,7 +520,7 @@ export class ClusterManager extends EventEmitter {
           targetServerId,
           pendingData,
           CONFIG.MAX_SERVERS_IN_CLUSTER,
-          JSON.stringify(serverInfo),
+          JSON.stringify(compactClusterServerRecord(serverInfo)),
           JSON.stringify(keyInfo),
           JSON.stringify(healthInfo)
         ));
@@ -595,10 +611,7 @@ export class ClusterManager extends EventEmitter {
       await withRedisClient(async (client) => {
         const serverData = await client.hget(CLUSTER_KEYS.SERVERS, targetServerId);
         if (serverData) {
-          const parsed = parseClusterRecord(serverData);
-          serverInfo = isValidClusterServerRecord(parsed, targetServerId)
-            ? parsed
-            : { serverId: targetServerId };
+          serverInfo = await this.serverRecords.read(client, serverData, targetServerId) ?? { serverId: targetServerId };
         }
 
         const pendingData = await client.hget(CLUSTER_KEYS.PENDING, targetServerId);
@@ -679,21 +692,20 @@ export class ClusterManager extends EventEmitter {
       await withRedisClient(async (client) => {
         const serverData = await client.hget(CLUSTER_KEYS.SERVERS, this.serverId);
         if (serverData) {
-          const info = parseClusterRecord(serverData);
-          if (!isValidClusterServerRecord(info, this.serverId)) {
+          const info = await this.serverRecords.read(client, serverData, this.serverId);
+          if (!info) {
             console.warn('[CLUSTER] Server entry is corrupted, cannot update port', { serverId: this.serverId });
             return;
           }
           const oldPort = info.port;
-          info.port = actualPort;
-          info.host = this.#getAdvertisedHost();
+          const updated = { ...JSON.parse(serverData), port: actualPort, host: this.#getAdvertisedHost() };
           const committed = await client.eval(
             "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then redis.call('HSET', KEYS[1], ARGV[1], ARGV[3]); return 1 else return 0 end",
             1,
             CLUSTER_KEYS.SERVERS,
             this.serverId,
             serverData,
-            JSON.stringify(info)
+            JSON.stringify(updated)
           );
           if (committed !== 1) throw new Error('Cluster registration changed while updating its port');
           console.log('[CLUSTER] Updated server port in Redis', {
@@ -720,14 +732,14 @@ export class ClusterManager extends EventEmitter {
           return;
         }
 
-        const info = parseClusterRecord(serverInfo);
-        if (!isValidClusterServerRecord(info, this.serverId)) {
+        const info = await this.serverRecords.read(client, serverInfo, this.serverId);
+        if (!info) {
           console.warn('[CLUSTER] Server registration is corrupted', { serverId: this.serverId });
           membershipLost = true;
           return;
         }
-        info.lastHeartbeat = Date.now();
-        const updated = JSON.stringify(info);
+        const lastHeartbeat = Date.now();
+        const updated = JSON.stringify({ ...JSON.parse(serverInfo), lastHeartbeat });
         const committed = await client.eval(
           "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then redis.call('HSET', KEYS[1], ARGV[1], ARGV[3]); return 1 else return 0 end",
           1,
@@ -737,11 +749,16 @@ export class ClusterManager extends EventEmitter {
           updated
         );
         if (committed !== 1) {
-          membershipLost = !this.isPrimary;
-          if (this.isPrimary) throw new Error('Primary cluster registration changed during heartbeat');
+          const latest = await this.serverRecords.read(client, await client.hget(CLUSTER_KEYS.SERVERS, this.serverId), this.serverId);
+          membershipLost = !latest ||
+            latest.joinedAt !== info.joinedAt ||
+            Object.keys(info.publicKeys).some(key => latest.publicKeys[key] !== info.publicKeys[key]);
+          if (!membershipLost) {
+            console.info('[CLUSTER] Registration changed during heartbeat; will retry', { serverId: this.serverId });
+          }
           return;
         }
-        this.lastHeartbeatAt = info.lastHeartbeat;
+        this.lastHeartbeatAt = lastHeartbeat;
       });
       if (membershipLost) {
         this.isApproved = false;
@@ -798,21 +815,14 @@ export class ClusterManager extends EventEmitter {
             for (let i = 0; i < entries.length; i += 2) {
               const serverId = entries[i];
               const data = entries[i + 1];
-              const serverInfo = parseClusterRecord(data);
+              const serverInfo = await this.serverRecords.read(client, data, serverId, now);
 
-              if (!isValidClusterServerRecord(serverInfo, serverId, now)) {
+              if (!serverInfo) {
                 console.warn('[CLUSTER] Removing corrupted server entry during health check', { serverId });
-                pipe.hdel(CLUSTER_KEYS.SERVERS, serverId);
-                pipe.hdel(CLUSTER_KEYS.HEALTH, serverId);
-                pipe.hdel(CLUSTER_KEYS.KEYS, serverId);
-                pipe.hdel(CLUSTER_KEYS.TOKENS, serverId);
-                await client.eval(
-                  "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
-                  1,
-                  CLUSTER_KEYS.MASTER,
-                  serverId
-                );
-                hasCommands = true;
+                if (await removeClusterRecordIfCurrent(client, serverId, data)) {
+                  this.clusterServers.delete(serverId);
+                  this.serverHealth.delete(serverId);
+                }
                 continue;
               }
 
@@ -860,64 +870,22 @@ export class ClusterManager extends EventEmitter {
           const [nextCursor, entries] = await client.hscan(CLUSTER_KEYS.SERVERS, cursor, 'COUNT', batchCount);
           cursor = nextCursor;
           if (entries && entries.length) {
-            const pipeline = client.pipeline();
-            let hasCommands = false;
-
             for (let i = 0; i < entries.length; i += 2) {
               const serverId = entries[i];
               const data = entries[i + 1];
-              try {
-                const serverInfo = parseClusterRecord(data);
-                if (!isValidClusterServerRecord(serverInfo, serverId, now)) throw new Error('Invalid cluster server record');
-                const timeSinceHeartbeat = now - serverInfo.lastHeartbeat;
-
-                if (timeSinceHeartbeat > CONFIG.SERVER_TIMEOUT * 2) {
-                  console.warn('[CLUSTER] Removing stale server entry', {
-                    serverId,
-                    timeSinceHeartbeat: Math.round(timeSinceHeartbeat / 1000) + 's',
-                    lastHeartbeat: new Date(serverInfo.lastHeartbeat).toISOString()
-                  });
-
-                  pipeline.hdel(CLUSTER_KEYS.SERVERS, serverId);
-                  pipeline.hdel(CLUSTER_KEYS.HEALTH, serverId);
-                  pipeline.hdel(CLUSTER_KEYS.KEYS, serverId);
-                  pipeline.hdel(CLUSTER_KEYS.TOKENS, serverId);
-
-                  if (serverInfo.isPrimary) {
-                    const currentMaster = await client.get(CLUSTER_KEYS.MASTER);
-                    if (currentMaster === serverId) {
-                      console.warn('[CLUSTER] Removing stale primary server master key', { serverId });
-                      await client.eval(
-                        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
-                        1,
-                        CLUSTER_KEYS.MASTER,
-                        serverId
-                      );
-                    }
-                  }
-
-                  hasCommands = true;
-                  cleanedCount++;
-                }
-              } catch (_parseError) {
+              const serverInfo = await this.serverRecords.read(client, data, serverId, now);
+              if (!serverInfo) {
                 console.warn('[CLUSTER] Removing corrupted server entry', { serverId });
-                pipeline.hdel(CLUSTER_KEYS.SERVERS, serverId);
-                pipeline.hdel(CLUSTER_KEYS.HEALTH, serverId);
-                pipeline.hdel(CLUSTER_KEYS.KEYS, serverId);
-                pipeline.hdel(CLUSTER_KEYS.TOKENS, serverId);
-                await client.eval(
-                  "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
-                  1,
-                  CLUSTER_KEYS.MASTER,
-                  serverId
-                );
-                hasCommands = true;
-                cleanedCount++;
+              } else {
+                const timeSinceHeartbeat = now - serverInfo.lastHeartbeat;
+                if (timeSinceHeartbeat <= CONFIG.SERVER_TIMEOUT * 2) continue;
+                console.warn('[CLUSTER] Removing stale server entry', {
+                  serverId,
+                  timeSinceHeartbeat: Math.round(timeSinceHeartbeat / 1000) + 's',
+                  lastHeartbeat: new Date(serverInfo.lastHeartbeat).toISOString()
+                });
               }
-            }
-
-            if (hasCommands) {
-              await pipeline.exec();
+              if (await removeClusterRecordIfCurrent(client, serverId, data)) cleanedCount++;
             }
           }
         } while (cursor !== '0');
@@ -997,17 +965,16 @@ export class ClusterManager extends EventEmitter {
 
         // Find the oldest server (earliest joinedAt timestamp) = next in queue
         for (const [serverId, data] of Object.entries(servers)) {
-          const info = parseClusterRecord(data);
-          if (!isValidClusterServerRecord(info, serverId)) continue;
+          const info = await this.serverRecords.read(client, data, serverId);
+          if (!info) continue;
           if (info.joinedAt < oldestTime) {
             oldestTime = info.joinedAt;
-            oldestServer = { serverId, info };
+            oldestServer = { serverId, info, data };
           }
         }
 
         if (oldestServer) {
           // Promote to primary only if no other server won the election first.
-          oldestServer.info.isPrimary = true;
           const promoted = await client.eval(
             "local current = redis.call('GET', KEYS[1]); if (not current) or current == ARGV[1] then redis.call('HSET', KEYS[2], ARGV[2], ARGV[3]); redis.call('SET', KEYS[1], ARGV[2]); return 1 else return 0 end",
             2,
@@ -1015,7 +982,7 @@ export class ClusterManager extends EventEmitter {
             CLUSTER_KEYS.SERVERS,
             failedPrimaryId,
             oldestServer.serverId,
-            JSON.stringify(oldestServer.info)
+            JSON.stringify({ ...JSON.parse(oldestServer.data), isPrimary: true })
           );
           if (promoted !== 1) {
             console.log('[CLUSTER] Primary election already completed by another server');
@@ -1063,6 +1030,8 @@ export class ClusterManager extends EventEmitter {
 
       console.log('[CLUSTER] Message subscriber initialized');
     } catch (error) {
+      await closeSubscriber(this.messageSubscriber);
+      this.messageSubscriber = null;
       console.error('[CLUSTER] Failed to setup message subscriber', error);
       throw error;
     }
@@ -1263,13 +1232,13 @@ export class ClusterManager extends EventEmitter {
         client.get(CLUSTER_KEYS.MASTER),
       ]);
 
-      const validServers = Object.entries(servers)
-        .map(([id, data]) => {
-          const info = parseClusterRecord(data);
-          if (!isValidClusterServerRecord(info, id)) return null;
+      const validServers = (await Promise.all(Object.entries(servers)
+        .map(async ([id, data]) => {
+          const info = await this.serverRecords.read(client, data, id);
+          if (!info) return null;
           const healthInfo = health[id] ? parseClusterRecord(health[id]) : null;
           return { ...info, serverId: id, health: healthInfo };
-        })
+        })))
         .filter(Boolean);
       const validPending = Object.entries(pending)
         .map(([id, data]) => {
@@ -1373,14 +1342,7 @@ export class ClusterManager extends EventEmitter {
     }
 
     if (this.messageSubscriber) {
-      try {
-        await this.messageSubscriber.unsubscribe();
-        await this.messageSubscriber.quit();
-      } catch (error) {
-        if (!error?.message?.includes('pool is draining') && !error?.message?.includes('Connection is closed')) {
-          console.error('[CLUSTER] Error closing message subscriber', error);
-        }
-      }
+      await closeSubscriber(this.messageSubscriber);
       this.messageSubscriber = null;
     }
 

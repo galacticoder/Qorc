@@ -30,8 +30,9 @@ const STORED_RECORD_KEYS = Object.freeze(['authPublicKey', 'envelope', 'salt']);
 let worker = null;
 let currentFingerprint = null;
 let currentEpoch = null;
-let refreshPromise = null;
-let answerOperationTail = Promise.resolve();
+let operationTail = Promise.resolve();
+let serviceGeneration = 0;
+let stopping = false;
 
 export function privateAuthPirWorkerPath() {
   return process.env.QORC_PIR_WORKER_PATH || DEFAULT_WORKER_PATH;
@@ -152,13 +153,23 @@ export function createPrivateAuthPirSnapshot(records) {
   }
 }
 
-async function ensureWorkerStarted() {
-  if (!worker) worker = new PirWorkerClient(privateAuthPirWorkerPath());
-  await worker.start();
-  return worker;
+function checkServiceGeneration(generation) {
+  if (stopping || generation !== serviceGeneration) {
+    throw new Error('Private authentication PIR service is stopping');
+  }
 }
 
-export async function ensurePrivateAuthPirSnapshot(records, signal) {
+function queuePirOperation(operation) {
+  const generation = serviceGeneration;
+  const result = operationTail.then(() => {
+    checkServiceGeneration(generation);
+    return operation(generation);
+  });
+  operationTail = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+async function prepareSnapshot(records, signal, generation) {
   throwIfAuthConnectionClosed(signal);
   const prepared = createPrivateAuthPirSnapshot(records);
   try {
@@ -169,66 +180,66 @@ export async function ensurePrivateAuthPirSnapshot(records, signal) {
       return currentEpoch;
     }
 
-    if (refreshPromise) {
-      await refreshPromise;
-      if (
-        prepared.fingerprint === currentFingerprint &&
-        worker?.loadedEpoch === currentEpoch
-      ) {
-        return currentEpoch;
-      }
-    }
-
-    refreshPromise = (async () => {
-      const target = await ensureWorkerStarted();
+    const target = worker ??= new PirWorkerClient(privateAuthPirWorkerPath());
+    try {
+      if (target.loadedEpoch !== null) await target.stop();
+      checkServiceGeneration(generation);
+      throwIfAuthConnectionClosed(signal);
+      await target.start();
+      checkServiceGeneration(generation);
       throwIfAuthConnectionClosed(signal);
       await target.build(
         prepared.epoch,
         prepared.rows,
         PRIVATE_AUTH_PIR_RECORD_BYTES
       );
+      checkServiceGeneration(generation);
       currentFingerprint = prepared.fingerprint;
       currentEpoch = prepared.epoch;
       return currentEpoch;
-    })();
-    try {
-      return await refreshPromise;
     } catch (error) {
-      currentFingerprint = null;
-      currentEpoch = null;
+      if (worker === target) {
+        worker = null;
+        currentFingerprint = null;
+        currentEpoch = null;
+      }
+      await target.stop();
       throw error;
-    } finally {
-      refreshPromise = null;
     }
   } finally {
     wipeRows(prepared.rows);
   }
 }
 
-export async function answerPrivateAuthPir(records, query, pubParams, signal) {
-  const run = async () => {
-    const epoch = await ensurePrivateAuthPirSnapshot(records, signal);
+export function ensurePrivateAuthPirSnapshot(records, signal) {
+  return queuePirOperation(generation => prepareSnapshot(records, signal, generation));
+}
+
+export function answerPrivateAuthPir(records, query, pubParams, signal) {
+  return queuePirOperation(async (generation) => {
+    const epoch = await prepareSnapshot(records, signal, generation);
+    checkServiceGeneration(generation);
     throwIfAuthConnectionClosed(signal);
     const response = await worker.answer(epoch, query, pubParams);
+    checkServiceGeneration(generation);
     throwIfAuthConnectionClosed(signal);
     return response;
-  };
-  const operation = answerOperationTail.then(run, run);
-  answerOperationTail = operation.then(() => undefined, () => undefined);
-  return operation;
+  });
 }
 
 export async function startPrivateAuthPirService(records = []) {
-  await ensureWorkerStarted();
+  stopping = false;
   await ensurePrivateAuthPirSnapshot(records);
 }
 
 export async function stopPrivateAuthPirService() {
+  stopping = true;
+  serviceGeneration += 1;
+  const pending = operationTail;
   const target = worker;
   worker = null;
   currentFingerprint = null;
   currentEpoch = null;
-  refreshPromise = null;
-  answerOperationTail = Promise.resolve();
   await target?.stop();
+  await pending;
 }

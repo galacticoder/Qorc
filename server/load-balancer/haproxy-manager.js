@@ -25,6 +25,7 @@ const HAPROXY_PID_FILE = IS_ROOT
 const BUNDLED_HAPROXY_BIN = '/opt/qorc-edge/bin/haproxy';
 const BUNDLED_LIBRARY_DIR = '/opt/qorc-edge/lib';
 const BUNDLED_OQS_MODULE = '/opt/qorc-edge/lib/ossl-modules/oqsprovider.so';
+const HAPROXY_COMMAND_TIMEOUT_MS = 15_000;
 
 export class HAProxyManager {
     constructor() {
@@ -106,7 +107,9 @@ export class HAProxyManager {
                 if (existsSync(statsSock)) { await fs.unlink(statsSock).catch(() => { }); }
             } catch { }
 
-            await execFileAsync(this.haproxyBin, ['-f', this.configPath, '-D', '-p', this.pidFile], { env });
+            await execFileAsync(this.haproxyBin, ['-f', this.configPath, '-D', '-p', this.pidFile], {
+                env, timeout: HAPROXY_COMMAND_TIMEOUT_MS,
+            });
 
             const started = await readProcessIdFileSnapshot(this.pidFile);
             if (!started?.pid || !await processMatchesExecutable(started.pid, this.haproxyBin)) {
@@ -175,7 +178,8 @@ export class HAProxyManager {
             env.OQS_PROVIDER_MODULE = BUNDLED_OQS_MODULE;
             env.OPENSSL_CONF = process.env.OPENSSL_CONF;
 
-            const { stdout: validationOutput } = await execFileAsync(this.haproxyBin, ['-f', this.configPath, '-c'], { env });
+            const options = { env, timeout: HAPROXY_COMMAND_TIMEOUT_MS };
+            const { stdout: validationOutput } = await execFileAsync(this.haproxyBin, ['-f', this.configPath, '-c'], options);
             console.log('[AUTO-LB] HAProxy config validated', { output: validationOutput.trim() });
 
             const oldSnapshot = await readProcessIdFileSnapshot(this.pidFile);
@@ -183,7 +187,7 @@ export class HAProxyManager {
             if (!oldPid || !await processMatchesExecutable(oldPid, this.haproxyBin)) {
                 throw new Error('HAProxy PID file does not identify the bundled runtime');
             }
-            await execFileAsync(this.haproxyBin, ['-f', this.configPath, '-D', '-p', this.pidFile, '-sf', String(oldPid)], { env });
+            await execFileAsync(this.haproxyBin, ['-f', this.configPath, '-D', '-p', this.pidFile, '-sf', String(oldPid)], options);
 
             const newSnapshot = await readProcessIdFileSnapshot(this.pidFile);
             const newPid = newSnapshot?.pid;

@@ -150,7 +150,7 @@ pub(crate) mod anonymous_http {
     pub(crate) const RESPONSE_SMALL_BYTES: usize = 24 * 1024;
     pub(crate) const RESPONSE_TAG_UPDATE_BYTES: usize = 32 * 1024;
     pub(crate) const RESPONSE_TAG_INDEX_BYTES: usize = 256 * 1024;
-    pub(crate) const RESPONSE_KEY_TRANSPARENCY_SYNC_BYTES: usize = 1408 * 1024;
+    pub(crate) const RESPONSE_KEY_TRANSPARENCY_SYNC_BYTES: usize = 576 * 1024;
     pub(crate) const RESPONSE_PIR_BYTES: usize = 768 * 1024;
     pub(crate) const RESPONSE_AVATAR_BYTES: usize = 2576 * 1024;
     pub(crate) const RESPONSE_DISCOVERY_BYTES: usize = 2832 * 1024;

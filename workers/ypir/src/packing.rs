@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use log::debug;
 
+use spiral_rs::aligned_memory::AlignedMemory64;
 use spiral_rs::{arith::*, gadget::*, ntt::*, params::*, poly::*};
 
 use crate::server::Precomp;
@@ -275,14 +276,12 @@ fn pack_lwes_inner_non_recursive<'a>(
 pub fn precompute_pack<'a>(
     params: &'a Params,
     ell: usize,
-    rlwe_cts: &[PolyMatrixNTT<'a>],
+    mut working_set: Vec<PolyMatrixNTT<'a>>,
     fake_pub_params: &[PolyMatrixNTT<'a>],
     y_constants: &(Vec<PolyMatrixNTT<'a>>, Vec<PolyMatrixNTT<'a>>),
-) -> (PolyMatrixNTT<'a>, Vec<PolyMatrixNTT<'a>>, Vec<Vec<usize>>) {
+) -> (PolyMatrixNTT<'a>, Vec<AlignedMemory64>, Vec<Vec<usize>>) {
     assert!(fake_pub_params.len() == params.poly_len_log2);
     assert_eq!(params.crt_count, 2);
-
-    let mut working_set = rlwe_cts.to_vec();
 
     let mut y_times_ct_odd = PolyMatrixNTT::zero(params, 2, 1);
     let mut neg_y_times_ct_odd = PolyMatrixNTT::zero(params, 2, 1);
@@ -382,7 +381,13 @@ pub fn precompute_pack<'a>(
                 //     &ct_auto_1_ntt.raw().as_slice()[..30]
                 // );
 
-                res.push(condense_matrix(params, cur_ginv_ct_ntt));
+                // Both CRT residues fit in one word per coefficient. Store those
+                // words contiguously without the unused second CRT plane.
+                let mut compact = AlignedMemory64::new(params.poly_len * cur_ginv_ct_ntt.rows);
+                for (row, poly) in compact.as_mut_slice().chunks_exact_mut(params.poly_len).enumerate() {
+                    pack_crt_coefficients(poly, cur_ginv_ct_ntt.get_poly(row, 0));
+                }
+                res.push(compact);
 
                 let pub_param = &fake_pub_params[params.poly_len_log2 - 1 - (cur_ell - 1)];
                 // let ginv_ct_ntt = ginv_ct.ntt();
@@ -397,6 +402,7 @@ pub fn precompute_pack<'a>(
                 total_2 += now.elapsed().as_micros();
             };
         }
+        working_set.truncate(num_out);
     }
 
     if false {
@@ -413,16 +419,15 @@ pub fn precompute_pack<'a>(
     (working_set[0].clone(), res, tables)
 }
 
-pub fn pack_using_precomp_vals<'a>(
+pub(crate) fn pack_precomp_base<'a>(
     params: &'a Params,
     ell: usize,
     pub_params: &[PolyMatrixNTT<'a>],
-    b_values: &[u64],
     precomp_res: &PolyMatrixNTT<'a>,
-    precomp_vals: &[PolyMatrixNTT<'a>],
+    precomp_vals: &[AlignedMemory64],
     precomp_tables: &[Vec<usize>],
     y_constants: &(Vec<PolyMatrixNTT<'a>>, Vec<PolyMatrixNTT<'a>>),
-) -> PolyMatrixNTT<'a> {
+) -> PolyMatrixRaw<'a> {
     // let now = Instant::now();
     // let mut working_set = vec![PolyMatrixNTT::zero(params, 1, 1); 1 << ell];
     let mut working_set = Vec::with_capacity(1 << (ell - 1));
@@ -491,7 +496,7 @@ pub fn pack_using_precomp_vals<'a>(
             // let w_times_ginv_ct = &w * cur_ginv_ct_ntt;
             // multiply(&mut w_times_ginv_ct, &w, &cur_ginv_ct_ntt);
             // w_times_ginv_ct.as_mut_slice().fill(0);
-            fast_multiply_no_reduce(params, &mut w_times_ginv_ct, &w, &cur_ginv_ct_ntt, 0);
+            fast_multiply_no_reduce(params, &mut w_times_ginv_ct, w, cur_ginv_ct_ntt);
             num_muls += 1;
             time_2 += now.elapsed().as_micros();
 
@@ -539,46 +544,48 @@ pub fn pack_using_precomp_vals<'a>(
     let mut resulting_row_1 = working_set[0].clone();
     fast_reduce(&mut resulting_row_1);
 
-    let resulting_row_1 = resulting_row_1.as_slice();
+    let mut packed = precomp_res.clone();
+    packed.get_poly_mut(1, 0).copy_from_slice(resulting_row_1.as_slice());
+    packed.raw()
+}
 
-    let mut res = precomp_res.clone();
-    // {
-    //     let r = res.raw();
-    //     println!("res row 0: {:?}", &r.get_poly(0, 0)[..30]);
-    //     println!("res row 1: {:?}", &r.get_poly(1, 0)[..30]);
-    // }
-    res.get_poly_mut(1, 0).copy_from_slice(resulting_row_1);
-
-    // println!(
-    //     "precomp_res     row 1: {:?}",
-    //     &precomp_res.raw().get_poly(1, 0)[..30]
-    // );
-    // println!(
-    //     "resulting_row_1 row 1: {:?}",
-    //     &working_set[0].raw().get_poly(1, 0)[..30]
-    // );
-
-    // let mut res = precomp_res.clone();
-
-    let mut out_raw = res.raw();
+pub(crate) fn apply_packing_values<'a>(
+    mut packed: PolyMatrixRaw<'a>,
+    params: &'a Params,
+    b_values: &[u64],
+) -> PolyMatrixRaw<'a> {
+    assert_eq!(b_values.len(), params.poly_len);
     for z in 0..params.poly_len {
         let val = barrett_reduction_u128(params, b_values[z] as u128 * params.poly_len as u128);
         let idx = params.poly_len + z;
-        out_raw.data[idx] += val;
-        if out_raw.data[idx] >= params.modulus {
-            out_raw.data[idx] -= params.modulus;
+        packed.data[idx] += val;
+        if packed.data[idx] >= params.modulus {
+            packed.data[idx] -= params.modulus;
         }
     }
-    let out = out_raw.ntt();
-    // println!("time_5: {} us", now.elapsed().as_micros());
+    packed
+}
 
-    // for z in 0..params.poly_len {
-    //     let b_value = b_values[z];
-    //     let val = barrett_u64(params, res.get_poly(1, 0)[z] + b_value);
-    //     res.get_poly_mut(1, 0)[z] = val;
-    // }
-
-    out
+pub fn pack_using_precomp_vals<'a>(
+    params: &'a Params,
+    ell: usize,
+    pub_params: &[PolyMatrixNTT<'a>],
+    b_values: &[u64],
+    precomp_res: &PolyMatrixNTT<'a>,
+    precomp_vals: &[AlignedMemory64],
+    precomp_tables: &[Vec<usize>],
+    y_constants: &(Vec<PolyMatrixNTT<'a>>, Vec<PolyMatrixNTT<'a>>),
+) -> PolyMatrixNTT<'a> {
+    let base = pack_precomp_base(
+        params,
+        ell,
+        pub_params,
+        precomp_res,
+        precomp_vals,
+        precomp_tables,
+        y_constants,
+    );
+    apply_packing_values(base, params, b_values).ntt()
 }
 
 pub fn pack_single_lwe<'a>(
@@ -678,19 +685,17 @@ pub fn fast_add_into(res: &mut PolyMatrixNTT, a: &PolyMatrixNTT) {
     }
 }
 
-pub fn fast_multiply_no_reduce(
+fn fast_multiply_no_reduce(
     params: &Params,
     res: &mut PolyMatrixNTT,
     a: &PolyMatrixNTT,
-    b: &PolyMatrixNTT,
-    _start_inner_dim: usize,
+    b: &AlignedMemory64,
 ) {
     assert_eq!(res.rows, a.rows);
-    assert_eq!(res.cols, b.cols);
     assert_eq!(res.rows, 1);
     assert_eq!(res.cols, 1);
 
-    assert_eq!(a.cols, b.rows);
+    assert_eq!(a.cols * params.poly_len, b.len());
     assert_eq!(params.crt_count * params.poly_len, 2 * 2048);
 
     unsafe {
@@ -704,7 +709,7 @@ pub fn fast_multiply_no_reduce(
             let mut sum_hi = crate::m512::zero();
             for k in 0..a.cols {
                 let p_x = a_ptr.add(k * 2 * pol_sz + idx);
-                let p_y = b_ptr.add(k * 2 * pol_sz + idx);
+                let p_y = b_ptr.add(k * pol_sz + idx);
 
                 let x = crate::m512::load(p_x as *const u64);
                 let x_lo = x;
@@ -732,14 +737,18 @@ pub fn condense_matrix<'a>(params: &'a Params, a: &PolyMatrixNTT<'a>) -> PolyMat
     let mut res = PolyMatrixNTT::zero(params, a.rows, a.cols);
     for i in 0..a.rows {
         for j in 0..a.cols {
-            let res_poly = &mut res.get_poly_mut(i, j);
-            let a_poly = a.get_poly(i, j);
-            for z in 0..params.poly_len {
-                res_poly[z] = a_poly[z] | (a_poly[z + params.poly_len] << 32);
-            }
+            let packed = &mut res.get_poly_mut(i, j)[..params.poly_len];
+            pack_crt_coefficients(packed, a.get_poly(i, j));
         }
     }
     res
+}
+
+fn pack_crt_coefficients(packed: &mut [u64], coefficients: &[u64]) {
+    let (low, high) = coefficients.split_at(packed.len());
+    for ((word, &low), &high) in packed.iter_mut().zip(low).zip(high) {
+        *word = low | (high << 32);
+    }
 }
 
 pub fn uncondense_matrix<'a>(params: &'a Params, a: &PolyMatrixNTT<'a>) -> PolyMatrixNTT<'a> {
@@ -866,27 +875,22 @@ pub fn prep_pack_lwes<'a>(
 
     assert!(cols_to_do == params.poly_len);
 
-    let mut rlwe_cts = Vec::new();
-    for i in 0..cols_to_do {
-        let mut rlwe_ct = PolyMatrixRaw::zero(params, 2, 1);
+    let mut column = vec![0; params.poly_len];
+    (0..cols_to_do)
+        .map(|index| {
+            for (coefficient, row) in column.iter_mut().zip(lwe_cts.chunks_exact(params.poly_len)) {
+                *coefficient = row[index];
+            }
+            prep_pack_lwe(params, &column)
+        })
+        .collect()
+}
 
-        // 'a' vector
-        // put this in negacyclic order
-        let mut poly = Vec::new();
-        for j in 0..params.poly_len {
-            poly.push(lwe_cts[j * params.poly_len + i])
-        }
-        let nega = negacyclic_perm(&poly, 0, params.modulus);
-
-        for j in 0..params.poly_len {
-            rlwe_ct.get_poly_mut(0, 0)[j] = nega[j];
-        }
-        // 'b' scalar (skip)
-
-        rlwe_cts.push(rlwe_ct.ntt());
-    }
-
-    rlwe_cts
+pub(crate) fn prep_pack_lwe<'a>(params: &'a Params, column: &[u64]) -> PolyMatrixNTT<'a> {
+    let mut rlwe_ct = PolyMatrixRaw::zero(params, 2, 1);
+    let a = negacyclic_perm(column, 0, params.modulus);
+    rlwe_ct.get_poly_mut(0, 0).copy_from_slice(&a);
+    rlwe_ct.ntt()
 }
 
 pub fn prep_pack_many_lwes<'a>(
