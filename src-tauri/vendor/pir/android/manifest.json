@@ -1,15 +1,15 @@
 {
   "abis": {
     "arm64-v8a": {
-      "sha256": "90642c08e2b10dbcce880eb70fcd81846d1787f02642d53bc7599c44b1479eb9",
-      "size": 509224
+      "sha256": "864b4f5627b08012fc33497bd600ef7079462193976bacf3d7c2d203257003a7",
+      "size": 509232
     },
     "x86_64": {
-      "sha256": "9880096d0df042c4f39cd913cfdfd247ad055f8a8594be3b0954bccf991fa972",
-      "size": 542864
+      "sha256": "c73d867e116f0e154e0a4eab23a36a21a10692582f2fa3584a3ccce3b3d7d405",
+      "size": 542848
     }
   },
-  "sourceSha256": "ff97c9ec05cd7545acc7dc882ddf7c553ff23537c73b61473ba6b95393343d54",
+  "sourceSha256": "e1ecb79ac8afa0699431f516e496a892c0f951af0a18acedb58207d5c434b3bc",
   "ndk": "27.3.13750724",
   "minSdk": 24,
   "rustc": "rustc 1.95.0 (59807616e 2026-04-14)"
